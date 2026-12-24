@@ -12,6 +12,7 @@ _TEST_DB_NAME = f"pyrex_test_{uuid.uuid4().hex[:8]}"
 os.environ["MONGODB_DB_NAME"] = _TEST_DB_NAME
 os.environ["PYREX_SKIP_DEMO_SEED"] = "1"
 os.environ["PYREX_DISABLE_GEMINI"] = "1"
+os.environ["PYREX_DISABLE_RATE_LIMIT"] = "1"
 _TEST_TMP_DIR = Path(__file__).resolve().parent / f"_test_content_{uuid.uuid4().hex[:6]}"
 os.environ["PYREX_CURRICULUM_PDF_PATH"] = str(_TEST_TMP_DIR / "curriculum.pdf")
 os.environ["PYREX_MODULES_PDF_DIR"] = str(_TEST_TMP_DIR / "modules")
@@ -740,5 +741,191 @@ def test_all_uploaded_modules_strict_pdf_questions_and_hints(client: TestClient)
             # Never leak recursion into Functions if not taught
             if "functions" in title_lower:
                 assert "def tri(" not in combined
+
+
+def test_sandbox_security_hardening(client: TestClient):
+    """Verify sandbox blocks format-string introspection, frame walking, and DoS bombs."""
+    # 1. Direct format-string dunder traversal blocked by AST
+    r1 = client.post("/api/lessons/run", json={"code": 'print("{0.__globals__}".format(range))'})
+    assert r1.status_code == 200
+    assert r1.json()["success"] is False
+
+    # 2. Concatenated format-string traversal cannot leak sys/os/builtins from safe_range
+    r2 = client.post(
+        "/api/lessons/run",
+        json={"code": 's = "{0." + "__globals__}"\nprint(s.format(range))'},
+    )
+    assert r2.status_code == 200
+    combined_r2 = f"{r2.json()['stdout']} {r2.json()['error'] or ''}".lower()
+    assert "mongodb" not in combined_r2
+    assert "gemini" not in combined_r2
+    assert "module 'sys'" not in combined_r2
+    assert "module 'os'" not in combined_r2
+
+    # 3. format_map & exception traceback frame walking blocked
+    r3 = client.post(
+        "/api/lessons/run",
+        json={"code": 'print("{a}".format_map({"a": 1}))'},
+    )
+    assert r3.json()["success"] is False
+
+    r4 = client.post(
+        "/api/lessons/run",
+        json={"code": "try:\n    1/0\nexcept Exception as e:\n    print(e.tb_frame)"},
+    )
+    assert r4.json()["success"] is False
+
+    # 4. Exponentiation, sequence multiplication, and stdout bombs blocked
+    r5 = client.post("/api/lessons/run", json={"code": "print(9 ** 999999)"})
+    assert r5.json()["success"] is False
+
+    r6 = client.post("/api/lessons/run", json={"code": 'x = "a" * 500000'})
+    assert r6.json()["success"] is False
+
+    r7 = client.post(
+        "/api/lessons/run",
+        json={"code": 'for _ in range(1000):\n    print("A" * 50)'},
+    )
+    assert r7.json()["success"] is False
+    assert "Output limit exceeded" in (r7.json()["error"] or "")
+
+    # 5. Legitimate Python formatting & pow() continue working
+    r8 = client.post(
+        "/api/lessons/run",
+        json={"code": 'print("Hello {}".format("Pyrex"), pow(2, 10))'},
+    )
+    assert r8.json()["success"] is True
+    assert r8.json()["stdout"].strip() == "Hello Pyrex 1024"
+
+
+def test_security_auth_headers_idor_replay_and_uploads(client: TestClient, monkeypatch):
+    """Verify security headers, 72-byte password guard, IDOR/replay blocks, and PDF validation."""
+    # Security headers present on responses
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.headers.get("x-content-type-options") == "nosniff"
+    assert health.headers.get("x-frame-options") == "DENY"
+    assert "strict-origin" in (health.headers.get("referrer-policy") or "")
+
+    # Public curriculum source never leaks absolute OS paths
+    src = client.get("/api/curriculum/source")
+    assert src.status_code == 200
+    cfg_path = src.json()["configured_pdf_path"]
+    assert "\\" not in cfg_path and ":" not in cfg_path
+
+    # >72-byte passwords return clean 422 instead of crashing bcrypt with 500
+    long_pw = "a" * 80
+    reg_long = client.post(
+        "/api/auth/register",
+        json={"email": "longpw@pyrex.dev", "username": "longpw_user", "password": long_pw},
+    )
+    assert reg_long.status_code == 422
+
+    # Case-insensitive duplicate username rejected with 409
+    dup_case = client.post(
+        "/api/auth/register",
+        json={"email": "other_pip@pyrex.dev", "username": "PIP_OWL", "password": "secretpassword123"},
+    )
+    assert dup_case.status_code == 409
+
+    # Register a second distinct user to test cross-user IDOR
+    reg_u2 = client.post(
+        "/api/auth/register",
+        json={"email": "rival@pyrex.dev", "username": "rival_owl", "password": "secretpassword123"},
+    )
+    assert reg_u2.status_code == 201
+    h_u2 = {"Authorization": f"Bearer {reg_u2.json()['access_token']}"}
+
+    login_u1 = client.post(
+        "/api/auth/login",
+        json={"email": "pip@pyrex.dev", "password": "secretpassword123"},
+    )
+    h_u1 = {"Authorization": f"Bearer {login_u1.json()['access_token']}"}
+
+    # Cross-user event session submission returns 403; replay by owner returns 409
+    ev1 = client.get("/api/events/1", headers=h_u1)
+    assert ev1.status_code == 200
+    ev1_sid = ev1.json()["session_id"]
+
+    idor_ev = client.post(
+        "/api/events/1/submit",
+        headers=h_u2,
+        json={"session_id": ev1_sid, "answers": {}, "time_taken_seconds": 10},
+    )
+    assert idor_ev.status_code == 403
+
+    owner_sub = client.post(
+        "/api/events/1/submit",
+        headers=h_u1,
+        json={"session_id": ev1_sid, "answers": {}, "time_taken_seconds": 10},
+    )
+    assert owner_sub.status_code == 200
+
+    replay_ev = client.post(
+        "/api/events/1/submit",
+        headers=h_u1,
+        json={"session_id": ev1_sid, "answers": {}, "time_taken_seconds": 10},
+    )
+    assert replay_ev.status_code == 409
+
+    # Cross-module lesson session spoofing returns 403
+    curr_mods = client.get("/api/curriculum", headers=h_u1).json()["modules"]
+    mod1_id = curr_mods[0]["id"]
+    mod1_lesson_id = curr_mods[0]["lessons"][0]["id"]
+    mod2_id = curr_mods[1]["id"]
+    mod2_lesson_id = curr_mods[1]["lessons"][0]["id"]
+
+    mod1_q = client.post(
+        "/api/quiz/start",
+        headers=h_u1,
+        json={"module_id": mod1_id, "lesson_id": mod1_lesson_id, "count": 1},
+    )
+    assert mod1_q.status_code == 200
+    mod1_sid = mod1_q.json()["session_id"]
+    mod1_qid = mod1_q.json()["questions"][0]["id"]
+
+    spoof_sub = client.post(
+        "/api/lessons/submit",
+        headers=h_u1,
+        json={
+            "module_id": mod2_id,
+            "lesson_id": mod2_lesson_id,
+            "session_id": mod1_sid,
+            "question_id": mod1_qid,
+            "selected_choice_index": 0,
+        },
+    )
+    assert spoof_sub.status_code == 403
+
+    # Chapter quiz replay on /api/quiz/submit returns 409
+    cq = client.post(
+        "/api/quiz/start",
+        headers=h_u1,
+        json={"module_id": mod1_id, "count": 2},
+    )
+    assert cq.status_code == 200
+    cq_sid = cq.json()["session_id"]
+    cq_sub1 = client.post("/api/quiz/submit", headers=h_u1, json={"session_id": cq_sid, "answers": []})
+    assert cq_sub1.status_code == 200
+    cq_sub2 = client.post("/api/quiz/submit", headers=h_u1, json={"session_id": cq_sid, "answers": []})
+    assert cq_sub2.status_code == 409
+
+    # Fake non-PDF file rejected by %PDF- magic-byte validation
+    fake_pdf = client.post(
+        "/api/admin/curriculum/upload-pdf",
+        headers=h_u1,
+        files={"file": ("evil.pdf", b"<html>not a pdf</html>", "application/pdf")},
+    )
+    assert fake_pdf.status_code == 400
+
+    # Admin allowlist enforced when configured (and fail-closed in production)
+    monkeypatch.setenv("PYREX_ADMIN_EMAILS", "admin@pyrex.dev")
+    non_admin = client.post(
+        "/api/admin/curriculum/upload-pdf",
+        headers=h_u1,
+        files={"file": ("test.pdf", b"%PDF-1.4 dummy", "application/pdf")},
+    )
+    assert non_admin.status_code == 403
+
 
 

@@ -64,6 +64,7 @@ export function ModulePdfPreview({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1.0);
+  const [containerWidth, setContainerWidth] = useState(760);
 
   const [scrollPct, setScrollPct] = useState(0);
   const [maxReadPct, setMaxReadPct] = useState(() => getModulePdfProgress(moduleId));
@@ -168,13 +169,25 @@ export function ModulePdfPreview({
     }
   }, [moduleId, pageCount, onProgressChange, onExplored]);
 
+  // Track viewport width responsively without reading refs during render
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const measure = () => {
+      const next = Math.max(300, el.clientWidth - 48);
+      setContainerWidth((prev) => (Math.abs(prev - next) >= 4 ? next : prev));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [pdfDoc, pageCount]);
+
   // Compute display pixel width/height for a page at the current zoom
   const getDisplaySize = useCallback(
     (natural: PageSize) => {
-      const containerW = scrollRef.current?.clientWidth
-        ? Math.max(300, scrollRef.current.clientWidth - 48)
-        : 760;
-      const targetW = Math.floor(containerW * zoom);
+      const targetW = Math.floor(containerWidth * zoom);
       const scale = targetW / natural.width;
       return {
         width: targetW,
@@ -182,7 +195,7 @@ export function ModulePdfPreview({
         scale,
       };
     },
-    [zoom]
+    [containerWidth, zoom]
   );
 
   // Render a single page canvas on demand
@@ -286,7 +299,6 @@ export function ModulePdfPreview({
     const link = document.createElement('a');
     link.href = url;
     link.download = pdfFilename || `module_${moduleId}.pdf`;
-    link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 4000);

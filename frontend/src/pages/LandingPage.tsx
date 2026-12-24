@@ -162,12 +162,12 @@ export function LandingPage() {
               <h1 className="hero-title-shadow font-pixel text-3xl leading-relaxed sm:text-5xl lg:leading-snug">
                 {['Start', 'Your', 'Python', 'Adventure'].map((word, wIdx) => {
                   const palette = [
-                    { dark: '#FFB5C8', light: '#BE185D' }, // pink
-                    { dark: '#FFD6A5', light: '#B45309' }, // peach / amber
-                    { dark: '#FDFFB6', light: '#854D0E' }, // yellow / gold
-                    { dark: '#CAFFBF', light: '#15803D' }, // mint / green
-                    { dark: '#A0C4FF', light: '#1D4ED8' }, // sky / blue
-                    { dark: '#BDB2FF', light: '#6D28D9' }, // lavender / purple
+                    { dark: '#FFB5C8', light: '#9D174D' }, // pink
+                    { dark: '#FFD6A5', light: '#8A3509' }, // peach / amber
+                    { dark: '#FDFFB6', light: '#713F12' }, // yellow / gold
+                    { dark: '#CAFFBF', light: '#14532D' }, // mint / green
+                    { dark: '#A0C4FF', light: '#1E3A8A' }, // sky / blue
+                    { dark: '#BDB2FF', light: '#4C1D95' }, // lavender / purple
                   ];
                   return (
                     <span key={word} className="mr-3 inline-block whitespace-nowrap last:mr-0">

@@ -429,6 +429,16 @@ export function LessonWorkspace({
     if (!usesChoiceCards || !question || submitResult?.correct) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       const idx = Number(e.key) - 1;
       if (idx >= 0 && idx < question.choices.length) {
         setSelectedChoice(idx);

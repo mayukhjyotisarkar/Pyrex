@@ -8,6 +8,7 @@ No static/hardcoded quiz questions live here:
 """
 
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -214,13 +215,16 @@ def seed_demo_ecosystem(db: Database[dict[str, Any]]) -> None:
     """Seed realistic guild learners, XP history, event entries, and community posts once."""
     if os.getenv("PYREX_SKIP_DEMO_SEED", "").lower() in ("1", "true", "yes"):
         return
+    if os.getenv("PYREX_ENV", "development").strip().lower() == "production":
+        return
 
     now = datetime.now(timezone.utc)
     username_to_id: dict[str, int] = {}
 
     if db["users"].find_one({"email": DEMO_LEARNERS[0]["email"]}) is None:
-        demo_pw_hash = hash_password("pyrex-guild-demo-account!")
         for idx, learner in enumerate(DEMO_LEARNERS):
+            # Generate unique unguessable password per NPC demo account
+            demo_pw_hash = hash_password(secrets.token_urlsafe(32))
             user_id = get_next_sequence(db, "users")
             username_to_id[learner["username"]] = user_id
 

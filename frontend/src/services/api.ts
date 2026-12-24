@@ -71,6 +71,12 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   });
 
   if (!response.ok) {
+    if (response.status === 401 && token && !path.startsWith('/api/auth/login')) {
+      setStoredToken(null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('pyrex:auth-expired'));
+      }
+    }
     let detail = `Request failed (${response.status})`;
     try {
       const errBody = await response.json();
@@ -204,6 +210,12 @@ export async function fetchModulePdfBytes(moduleId: number): Promise<ArrayBuffer
     headers,
   });
   if (!response.ok) {
+    if (response.status === 401 && token) {
+      setStoredToken(null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('pyrex:auth-expired'));
+      }
+    }
     let detail = `Unable to load module PDF (${response.status})`;
     try {
       const errBody = await response.json();

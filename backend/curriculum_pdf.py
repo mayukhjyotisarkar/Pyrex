@@ -1311,8 +1311,9 @@ def ingest_pdf_bytes(
             combined = parse_modules_directory(all_pdfs)
             return sync_curriculum_document(db, combined, force=force)
         else:
-            CONTENT_DIR.mkdir(parents=True, exist_ok=True)
-            DEFAULT_PDF_PATH.write_bytes(pdf_bytes)
+            target_pdf = get_configured_pdf_path()
+            target_pdf.parent.mkdir(parents=True, exist_ok=True)
+            target_pdf.write_bytes(pdf_bytes)
 
     return sync_curriculum_document(db, parsed, force=force)
 

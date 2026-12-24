@@ -155,7 +155,8 @@ export function SnakeHeroGame() {
   const [score, setScore] = useState(0);
   const [highScore, setHighScore] = useState<number>(() => {
     try {
-      return Number(localStorage.getItem(HIGH_SCORE_KEY) || 40);
+      const parsed = Number(localStorage.getItem(HIGH_SCORE_KEY));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 40;
     } catch {
       return 40;
     }

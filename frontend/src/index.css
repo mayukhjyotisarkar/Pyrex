@@ -1,17 +1,5 @@
 @import "tailwindcss";
 
-@font-face {
-  font-family: "Game Paused";
-  src:
-    local("Game Paused"),
-    local("GamePaused-Regular"),
-    url("/fonts/GamePaused-Regular.ttf") format("truetype"),
-    url("/fonts/GamePaused-Regular.otf") format("opentype");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-
 :root {
   color-scheme: light dark;
   --font-pixel: "Pixelify Sans", "Silkscreen", sans-serif;
@@ -218,10 +206,6 @@ html[data-theme="light"] .text-slate-500 {
 }
 
 /* Accessible Saturated Brand Accents on Minecraft Sky & Soft Frosted Cards (WCAG AA 4.5:1+) */
-html[data-theme="light"] .text-\[\#FF9600\] {
-  color: #7c2d12 !important;
-}
-
 html[data-theme="light"] .text-\[\#1CB0F6\] {
   color: #083358 !important;
 }
@@ -295,7 +279,7 @@ a.bg-\[\#FACC15\]:hover {
 }
 
 html[data-theme="light"] .text-\[\#FF9600\] {
-  color: #3f6212 !important;
+  color: #27460a !important;
 }
 
 .fill-\[\#FF9600\] {

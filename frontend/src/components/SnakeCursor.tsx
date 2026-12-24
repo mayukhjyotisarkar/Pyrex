@@ -86,6 +86,7 @@ export function SnakeCursor() {
     if (!enabled) return;
 
     let rafId = 0;
+    const sparkleTimers = new Set<number>();
 
     const onMouseMove = (e: MouseEvent) => {
       mousePos.current.x = e.clientX;
@@ -128,9 +129,11 @@ export function SnakeCursor() {
         };
       });
       setSparkles((prev) => [...prev.slice(-12), ...burst]);
-      window.setTimeout(() => {
+      const tId = window.setTimeout(() => {
+        sparkleTimers.delete(tId);
         setSparkles((prev) => prev.filter((p) => !burst.some((b) => b.id === p.id)));
       }, 360);
+      sparkleTimers.add(tId);
     };
 
     const tick = () => {
@@ -178,6 +181,8 @@ export function SnakeCursor() {
       document.removeEventListener('mouseleave', onMouseLeave);
       window.removeEventListener('mousedown', onMouseDown);
       if (chompTimerRef.current) window.clearTimeout(chompTimerRef.current);
+      for (const tId of sparkleTimers) window.clearTimeout(tId);
+      sparkleTimers.clear();
     };
   }, [enabled]);
 

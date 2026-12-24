@@ -61,6 +61,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  useEffect(() => {
+    const onAuthExpired = () => {
+      setStoredToken(null);
+      setToken(null);
+      setUser(null);
+    };
+    window.addEventListener('pyrex:auth-expired', onAuthExpired);
+    return () => window.removeEventListener('pyrex:auth-expired', onAuthExpired);
+  }, []);
+
   const login = useCallback(async (email: string, password: string) => {
     const res = await loginUser({ email, password });
     setStoredToken(res.access_token);

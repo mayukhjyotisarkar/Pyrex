@@ -1,9 +1,15 @@
+import logging
 import os
+import re
+import threading
+import time
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pymongo import ASCENDING, DESCENDING, ReturnDocument
@@ -15,6 +21,7 @@ from auth import (
     get_current_user,
     get_optional_user,
     hash_password,
+    validate_auth_config,
     verify_password,
 )
 from curriculum_pdf import (
@@ -109,9 +116,45 @@ from schemas import (
 from seed import seed_curriculum, seed_demo_ecosystem, seed_events
 
 
+logger = logging.getLogger("pyrex.api")
+
+MAX_PDF_UPLOAD_BYTES = 25 * 1024 * 1024
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[tuple[str, str], deque[float]] = {}
+
+
+def _enforce_rate_limit(
+    request: Request,
+    bucket: str,
+    max_requests: int,
+    window_seconds: int = 60,
+) -> None:
+    """Thread-safe sliding-window per-IP rate limiter for sensitive endpoints."""
+    if os.getenv("PYREX_DISABLE_RATE_LIMIT", "").lower() in ("1", "true", "yes"):
+        return
+    client_ip = request.client.host if request.client else "unknown"
+    key = (bucket, client_ip)
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _RATE_LOCK:
+        hits = _RATE_BUCKETS.get(key)
+        if hits is None:
+            hits = deque()
+            _RATE_BUCKETS[key] = hits
+        while hits and hits[0] <= cutoff:
+            hits.popleft()
+        if len(hits) >= max_requests:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many requests. Please wait a moment and try again.",
+            )
+        hits.append(now)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Connect to MongoDB, ensure indexes, and seed curriculum, events, and ecosystem."""
+    """Validate config, connect to MongoDB, ensure indexes, and seed curriculum & events."""
+    validate_auth_config()
     db = connect_db()
     seed_curriculum(db)
     seed_events(db)
@@ -137,9 +180,21 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in cors_origins if origin.strip()],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+    )
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -458,7 +513,8 @@ def _serialize_curriculum_source(doc: CurriculumDocumentDoc) -> CurriculumSource
     pdf_path = get_configured_pdf_path()
     mod_pdfs = list_module_pdf_files()
     has_disk_pdfs = bool(mod_pdfs) or (pdf_path.exists() and pdf_path.is_file())
-    configured_loc = str(get_modules_pdf_dir()) if mod_pdfs else str(pdf_path)
+    # Never expose full server filesystem paths to public API callers
+    configured_loc = "content/modules" if mod_pdfs else f"content/{pdf_path.name}"
     return CurriculumSourceOut(
         source_filename=doc.source_filename,
         source_type=doc.source_type,
@@ -487,9 +543,15 @@ def _serialize_curriculum_source(doc: CurriculumDocumentDoc) -> CurriculumSource
 
 
 def _require_curriculum_admin(current_user: UserDoc) -> None:
-    """Enforce PYREX_ADMIN_EMAILS when configured; otherwise allow authenticated devs."""
+    """Enforce PYREX_ADMIN_EMAILS; fail closed in production when unset."""
     raw = os.getenv("PYREX_ADMIN_EMAILS", "").strip()
+    env_mode = os.getenv("PYREX_ENV", "development").strip().lower()
     if not raw:
+        if env_mode == "production":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin email allowlist (PYREX_ADMIN_EMAILS) is not configured.",
+            )
         return
     allowed = {e.strip().lower() for e in raw.split(",") if e.strip()}
     if current_user.email.lower() not in allowed:
@@ -572,8 +634,10 @@ def health_check():
 @app.post("/api/auth/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
 def register(
     payload: UserRegister,
+    request: Request,
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
+    _enforce_rate_limit(request, "auth_register", max_requests=15, window_seconds=60)
     normalized_email = payload.email.lower().strip()
     normalized_username = payload.username.strip()
 
@@ -582,17 +646,28 @@ def register(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email already exists.",
         )
-    if db["users"].find_one({"username": normalized_username}, {"_id": 1}):
+    if db["users"].find_one(
+        {"username": {"$regex": f"^{re.escape(normalized_username)}$", "$options": "i"}},
+        {"_id": 1},
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This username is already taken.",
         )
 
+    try:
+        pw_hash = hash_password(payload.password)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
     user = UserDoc(
         id=get_next_sequence(db, "users"),
         email=normalized_email,
         username=normalized_username,
-        hashed_password=hash_password(payload.password),
+        hashed_password=pw_hash,
         xp=50,  # Welcome bonus XP
         streak=1,
     )
@@ -622,8 +697,10 @@ def register(
 @app.post("/api/auth/login", response_model=TokenResponse)
 def login(
     payload: UserLogin,
+    request: Request,
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
+    _enforce_rate_limit(request, "auth_login", max_requests=25, window_seconds=60)
     normalized_email = payload.email.lower().strip()
     doc = db["users"].find_one({"email": normalized_email})
     user = UserDoc.model_validate(doc) if doc is not None else None
@@ -809,22 +886,28 @@ def submit_assessment(
     current_user: UserDoc = Depends(get_current_user),
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
-    raw = db["assessments"].find_one(
-        {"id": payload.assessment_id, "user_id": current_user.id}
+    now = datetime.now(timezone.utc)
+    # Atomically claim the unsubmitted assessment to prevent double-submit race conditions
+    raw = db["assessments"].find_one_and_update(
+        {"id": payload.assessment_id, "user_id": current_user.id, "submitted_at": None},
+        {"$set": {"submitted_at": now}},
+        return_document=ReturnDocument.BEFORE,
     )
     if raw is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Assessment session not found."
+        existing = db["assessments"].find_one(
+            {"id": payload.assessment_id, "user_id": current_user.id},
+            {"submitted_at": 1},
         )
-
-    assessment = AssessmentDoc.model_validate(raw)
-    if assessment.submitted_at is not None:
+        if existing is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Assessment session not found."
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This assessment session has already been submitted.",
         )
 
-    now = datetime.now(timezone.utc)
+    assessment = AssessmentDoc.model_validate(raw)
     started = assessment.started_at
     if started.tzinfo is None:
         started = started.replace(tzinfo=timezone.utc)
@@ -1095,24 +1178,32 @@ def get_curriculum_source(db: Database[dict[str, Any]] = Depends(get_db)):
 
 @app.post("/api/admin/curriculum/upload-pdf", response_model=CurriculumSourceOut)
 async def upload_curriculum_pdf(
+    request: Request,
     file: UploadFile = File(...),
     current_user: UserDoc = Depends(get_current_user),
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
     """Upload a study material PDF, parse chapters into MongoDB, and sync curriculum modules."""
+    _enforce_rate_limit(request, "admin_curriculum", max_requests=20, window_seconds=60)
     _require_curriculum_admin(current_user)
-    filename = (file.filename or "curriculum.pdf").strip()
-    if not filename.lower().endswith(".pdf"):
+    filename = Path((file.filename or "curriculum.pdf").strip()).name
+    if not filename or not filename.lower().endswith(".pdf"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please upload a valid .pdf study material file.",
         )
 
-    pdf_bytes = await file.read()
-    if len(pdf_bytes) > 25 * 1024 * 1024:
+    # Read bounded bytes to prevent OOM from oversized uploads
+    pdf_bytes = await file.read(MAX_PDF_UPLOAD_BYTES + 1)
+    if len(pdf_bytes) > MAX_PDF_UPLOAD_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="PDF file exceeds the 25 MB limit.",
+        )
+    if not pdf_bytes.startswith(b"%PDF-"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is not a valid PDF document.",
         )
 
     try:
@@ -1126,9 +1217,10 @@ async def upload_curriculum_pdf(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:
+        logger.exception("PDF curriculum ingestion failed for %s", filename)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to parse PDF: {exc}",
+            detail="Failed to parse the uploaded PDF. Ensure it is a valid, unencrypted text PDF.",
         ) from exc
 
     return _serialize_curriculum_source(synced)
@@ -1136,17 +1228,19 @@ async def upload_curriculum_pdf(
 
 @app.post("/api/admin/curriculum/reload", response_model=CurriculumSourceOut)
 def reload_curriculum_pdf(
+    request: Request,
     current_user: UserDoc = Depends(get_current_user),
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
     """Re-ingest PDFs from backend/content/modules/ (or backend/content/curriculum.pdf) into MongoDB."""
+    _enforce_rate_limit(request, "admin_curriculum", max_requests=20, window_seconds=60)
     _require_curriculum_admin(current_user)
     mod_pdfs = list_module_pdf_files()
     pdf_path = get_configured_pdf_path()
     if not mod_pdfs and not (pdf_path.exists() and pdf_path.is_file()):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No curriculum PDFs found in {get_modules_pdf_dir()} or {pdf_path}.",
+            detail="No curriculum PDFs found on disk to reload.",
         )
     try:
         synced = ensure_curriculum_synced(db, force=True)
@@ -1267,6 +1361,20 @@ def submit_dynamic_quiz(
             detail="You do not have access to submit this quiz session.",
         )
 
+    now = datetime.now(timezone.utc)
+    if session.lesson_id is None:
+        # Atomically claim full chapter quiz sessions once to prevent double-XP replay races
+        claimed = db["quiz_sessions"].find_one_and_update(
+            {"id": session.id, "submitted_at": None},
+            {"$set": {"submitted_at": now}},
+            return_document=ReturnDocument.BEFORE,
+        )
+        if claimed is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This quiz session has already been submitted. Start a fresh quiz!",
+            )
+
     modules = _all_modules_sorted(db)
     module = next((m for m in modules if m.id == session.module_id), None)
     if module is None:
@@ -1292,7 +1400,6 @@ def submit_dynamic_quiz(
     accuracy_pct = int(round((correct_count / max(1, total_questions)) * 100))
     passed = accuracy_pct >= 60 if total_questions > 1 else correct_count == total_questions
 
-    now = datetime.now(timezone.utc)
     xp_earned = 0
     leveled_up = False
     new_level: int | None = None
@@ -1523,11 +1630,12 @@ def get_module_pdf_file(
             detail="No uploaded PDF file is available for this module.",
         )
 
+    safe_pdf_name = re.sub(r"[^A-Za-z0-9._-]", "_", pdf_path.name) or f"module_{module_id}.pdf"
     return FileResponse(
         path=str(pdf_path),
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f'inline; filename="{pdf_path.name}"',
+            "Content-Disposition": f'inline; filename="{safe_pdf_name}"',
             "Cache-Control": "no-cache",
         },
     )
@@ -1539,17 +1647,17 @@ def get_module_detail(
     user: UserDoc | None = Depends(get_optional_user),
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
-    if module_id > 1 and user is None:
+    modules = _all_modules_sorted(db)
+    module = next((m for m in modules if m.id == module_id), None)
+    if module is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Module not found.")
+
+    if module.order_index > 1 and user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Create a free account or sign in to unlock modules beyond Level 1.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-
-    modules = _all_modules_sorted(db)
-    module = next((m for m in modules if m.id == module_id), None)
-    if module is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Module not found.")
 
     completed_ids = _completed_lesson_ids(db, user)
     unlocked_ids = _compute_unlocked_module_ids(modules, user, completed_ids)
@@ -1570,7 +1678,8 @@ def get_module_detail(
 
 
 @app.post("/api/lessons/run", response_model=CodeRunResponse)
-def run_code_snippet(payload: CodeRunRequest):
+def run_code_snippet(payload: CodeRunRequest, request: Request):
+    _enforce_rate_limit(request, "sandbox_run", max_requests=45, window_seconds=60)
     result = execute_python_safely(payload.code)
     return CodeRunResponse(success=result.success, stdout=result.stdout, error=result.error)
 
@@ -1581,17 +1690,17 @@ def submit_lesson(
     user: UserDoc | None = Depends(get_optional_user),
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
-    if payload.module_id > 1 and user is None:
+    modules = _all_modules_sorted(db)
+    module = next((m for m in modules if m.id == payload.module_id), None)
+    if module is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lesson not found.")
+
+    if module.order_index > 1 and user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Please sign in to submit lessons beyond Level 1.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-
-    modules = _all_modules_sorted(db)
-    module = next((m for m in modules if m.id == payload.module_id), None)
-    if module is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lesson not found.")
 
     completed_ids = _completed_lesson_ids(db, user)
     unlocked_ids = _compute_unlocked_module_ids(modules, user, completed_ids)
@@ -1630,6 +1739,16 @@ def submit_lesson(
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You do not have access to this quiz session.",
+            )
+        # Prevent cross-module / cross-lesson session spoofing
+        if (
+            session.session_type not in ("lesson", "module_quiz")
+            or session.module_id != module.id
+            or (session.lesson_id is not None and session.lesson_id != lesson.id)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This quiz session does not match the submitted lesson.",
             )
         target_q = (
             next((q for q in session.questions if q.id == payload.question_id), None)
@@ -2087,6 +2206,37 @@ def submit_event_entry(
             detail="Active event session not found. Open the event arena first.",
         )
 
+    # Prevent cross-user session IDOR
+    if session.user_id is not None and session.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to submit this event session.",
+        )
+
+    now = datetime.now(timezone.utc)
+    # Atomically claim event session so it cannot be replayed or raced
+    claimed = db["quiz_sessions"].find_one_and_update(
+        {"id": session.id, "submitted_at": None},
+        {"$set": {"submitted_at": now, "user_id": current_user.id}},
+        return_document=ReturnDocument.BEFORE,
+    )
+    if claimed is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This event session has already been submitted. Start a fresh run!",
+        )
+
+    # Verify elapsed time server-side to prevent client-forged tiebreaker times
+    started = session.started_at
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    server_elapsed = max(1, int(round((now - started).total_seconds())))
+    if server_elapsed > ev.time_limit_seconds + 20:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Event time limit exceeded. Start a fresh arena run to submit.",
+        )
+
     correct_count = 0
     score = 0
     for q in session.questions:
@@ -2110,7 +2260,6 @@ def submit_event_entry(
         {"id": session.id},
         {
             "$set": {
-                "submitted_at": datetime.now(timezone.utc),
                 "score": score,
                 "correct_count": correct_count,
                 "passed": correct_count >= max(1, total_questions // 2),
@@ -2118,7 +2267,7 @@ def submit_event_entry(
         },
     )
     accuracy = correct_count / max(1, total_questions)
-    clamped_time = min(payload.time_taken_seconds, ev.time_limit_seconds)
+    clamped_time = min(ev.time_limit_seconds, max(server_elapsed, payload.time_taken_seconds))
 
     existing_entry = db["event_entries"].find_one(
         {"event_id": ev.id, "user_id": current_user.id}
@@ -2283,26 +2432,31 @@ def toggle_like_community_post(
     current_user: UserDoc = Depends(get_current_user),
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
-    doc = db["community_posts"].find_one({"id": post_id})
-    if doc is None:
+    # Atomic toggle avoids lost updates under concurrent likes
+    updated = db["community_posts"].find_one_and_update(
+        {"id": post_id, "liked_by": current_user.id},
+        {"$pull": {"liked_by": current_user.id}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated is None:
+        updated = db["community_posts"].find_one_and_update(
+            {"id": post_id},
+            {"$addToSet": {"liked_by": current_user.id}},
+            return_document=ReturnDocument.AFTER,
+        )
+    if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found.")
 
-    liked_by: list[int] = list(doc.get("liked_by", []))
-    if current_user.id in liked_by:
-        liked_by.remove(current_user.id)
-    else:
-        liked_by.append(current_user.id)
-
-    db["community_posts"].update_one({"id": post_id}, {"$set": {"liked_by": liked_by}})
+    liked_by: list[int] = list(updated.get("liked_by", []))
     return CommunityPostOut(
-        id=int(doc["id"]),
-        user_id=int(doc["user_id"]),
-        username=doc["username"],
-        character_class=doc.get("character_class") or "wanderer",
-        title=doc["title"],
-        body=doc["body"],
-        tag=doc.get("tag", "Tips"),
+        id=int(updated["id"]),
+        user_id=int(updated["user_id"]),
+        username=updated["username"],
+        character_class=updated.get("character_class") or "wanderer",
+        title=updated["title"],
+        body=updated["body"],
+        tag=updated.get("tag", "Tips"),
         likes=len(liked_by),
         liked_by_me=current_user.id in liked_by,
-        created_at=doc["created_at"],
+        created_at=updated["created_at"],
     )

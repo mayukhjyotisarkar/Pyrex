@@ -660,7 +660,7 @@ export function EventsPage() {
                     {isAuthenticated ? (
                       <button
                         type="button"
-                        onClick={() => void handleBeginCompetition(false)}
+                        onClick={() => void handleBeginCompetition(true)}
                         className="btn-3d flex w-full items-center justify-center gap-2 rounded-2xl border-b-4 border-[#46A302] bg-[#58CC02] px-6 py-3.5 font-silkscreen text-xs font-bold uppercase text-[#0B101E] active:border-b-0"
                       >
                         <Swords className="h-4 w-4" />
