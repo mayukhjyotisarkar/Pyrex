@@ -11,6 +11,7 @@ import { PixelCloudSprite } from '../PixelCloudDecor';
 import { RoadmapMascotBubble } from './RoadmapMascotBubble';
 import { RoadmapNode } from './RoadmapNode';
 import { RoadmapSnakeGuide } from './RoadmapSnakeGuide';
+import { TreasureChest3D } from './TreasureChest3D';
 
 interface RoadmapWorldSectionProps {
   mod: ModuleItem;
@@ -60,16 +61,6 @@ export function RoadmapWorldSection({
   const prerequisiteText =
     mod.unlock_requirement ||
     `Complete World ${Math.max(1, mod.order_index - 1)} Star Trial to unlock ${meta.worldName}.`;
-
-  // Compute SVG path points in a 0..1000 x (totalCount * NODE_ROW_HEIGHT) coordinate space
-  const svgHeight = Math.max(NODE_ROW_HEIGHT, totalCount * NODE_ROW_HEIGHT);
-  const points = mod.lessons.map((_, idx) => {
-    const xPct = WINDING_X_PCT[idx % WINDING_X_PCT.length];
-    return {
-      x: xPct * 10, // 0..1000
-      y: idx * NODE_ROW_HEIGHT + 68, // center of node circle
-    };
-  });
 
   return (
     <section
@@ -193,72 +184,17 @@ export function RoadmapWorldSection({
         {/* Decorative Sky Clouds Flanking Each World Trail */}
         <div
           aria-hidden="true"
-          className="animate-cloud-sway pointer-events-none absolute -left-16 top-20 hidden opacity-85 lg:block"
+          className="animate-cloud-sway pointer-events-none absolute -left-16 top-20 hidden opacity-35 lg:block"
         >
           <PixelCloudSprite width={116} variant="fluffy" isLight={isLight} />
         </div>
         <div
           aria-hidden="true"
-          className="animate-cloud-sway pointer-events-none absolute -right-14 bottom-24 hidden opacity-80 lg:block"
+          className="animate-cloud-sway pointer-events-none absolute -right-14 bottom-24 hidden opacity-30 lg:block"
           style={{ animationDelay: '-3.2s' }}
         >
           <PixelCloudSprite width={128} variant="cumulus" isLight={isLight} />
         </div>
-
-        {/* Curved SVG Winding Trail behind nodes */}
-        <svg
-          aria-hidden="true"
-          viewBox={`0 0 1000 ${svgHeight}`}
-          preserveAspectRatio="none"
-          className="pointer-events-none absolute inset-0 h-full w-full"
-        >
-          {points.map((pt, idx) => {
-            if (idx >= points.length - 1) return null;
-            const next = points[idx + 1];
-            const midY = (pt.y + next.y) / 2;
-            const d = `M ${pt.x} ${pt.y} C ${pt.x} ${midY}, ${next.x} ${midY}, ${next.x} ${next.y}`;
-            const curLesson = mod.lessons[idx];
-            const nextLesson = mod.lessons[idx + 1];
-            const segmentDone = !locked && curLesson.is_completed;
-            const segmentActive =
-              !locked && (curLesson.id === activeLessonId || nextLesson.id === activeLessonId);
-
-            return (
-              <g key={`seg-${curLesson.id}`}>
-                {/* Outer road bed */}
-                <path
-                  d={d}
-                  stroke={isLight ? '#E6F3FF' : '#0B101E'}
-                  strokeWidth="22"
-                  strokeLinecap="round"
-                  fill="none"
-                />
-                {/* Inner trail */}
-                <path
-                  d={d}
-                  stroke={
-                    locked
-                      ? isLight
-                        ? '#6489B0'
-                        : '#263640'
-                      : segmentDone
-                        ? '#58CC02'
-                        : segmentActive
-                          ? meta.accentColor
-                          : isLight
-                            ? '#3898EC'
-                            : '#334155'
-                  }
-                  strokeWidth="10"
-                  strokeDasharray={segmentActive ? '16 12' : locked ? '10 12' : undefined}
-                  strokeLinecap="round"
-                  fill="none"
-                  className={segmentActive ? 'roadmap-trail-flow' : undefined}
-                />
-              </g>
-            );
-          })}
-        </svg>
 
         {/* Lesson Nodes positioned along the winding curve */}
         <div className="relative z-10">
@@ -293,6 +229,7 @@ export function RoadmapWorldSection({
                     accentColor={meta.accentColor}
                     onSelectLesson={(l) => onOpenLesson(mod.id, l.id)}
                     onSelectLocked={() => onLockedClick(mod)}
+                    floatDelay={idx * -0.31}
                   />
                 </div>
 
@@ -336,6 +273,18 @@ export function RoadmapWorldSection({
             );
           })}
         </div>
+
+        {totalCount > 0 && (
+          <div className="relative z-10 mt-5 flex justify-center pb-4">
+            <TreasureChest3D
+              unlocked={isWorldCleared}
+              claimed={false}
+              canClaim={false}
+              autoOpenOnly
+              requirement={`Complete all ${totalCount} lessons in ${meta.worldName} to open this chest.`}
+            />
+          </div>
+        )}
 
         {/* Mobile/Tablet compact Pip tip card at unlocked world milestone */}
         {!locked && (

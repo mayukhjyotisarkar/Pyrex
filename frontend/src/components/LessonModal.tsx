@@ -176,7 +176,7 @@ export function LessonWorkspace({
   onNextLesson,
   onExit,
 }: LessonWorkspaceProps) {
-  const { applyXpUpdate, refreshUser, setUserProfile, triggerCourseComplete } = useAuth();
+  const { applyXpUpdate, lives, refreshUser, setLives, setUserProfile, triggerCourseComplete } = useAuth();
   const { setLessonActive } = useMascot();
 
   // Hide the floating corner mascot while a lesson is active
@@ -198,7 +198,6 @@ export function LessonWorkspace({
   const [isRunning, setIsRunning] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitResult, setSubmitResult] = useState<LessonSubmitResponse | null>(null);
-  const [hearts, setHearts] = useState(5);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [authError, setAuthError] = useState(false);
   const [showStudyPanel, setShowStudyPanel] = useState(
@@ -212,6 +211,10 @@ export function LessonWorkspace({
   const submitIdemRef = useRef<{ sig: string; key: string } | null>(null);
 
   const loadingStudy = studyLoadedModuleId !== lesson.module_id;
+
+  useEffect(() => {
+    setLives(5);
+  }, [lesson.id, setLives]);
 
   useEffect(() => {
     let active = true;
@@ -348,7 +351,7 @@ export function LessonWorkspace({
       } else {
         if (soundEnabled) playFeedbackTone('error');
         setShowHint(true);
-        setHearts((h) => Math.max(1, h - 1));
+        setLives((h) => Math.max(1, h - 1));
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -531,7 +534,7 @@ export function LessonWorkspace({
 
           <div className="flex items-center gap-1.5 rounded-xl border-2 border-[#37464F] bg-[#131F24] px-3 py-1.5 text-sm font-black text-rose-400">
             <Heart className="h-4 w-4 fill-rose-500 text-rose-500" />
-            <span>{hearts}</span>
+            <span>{lives}</span>
           </div>
         </div>
       </div>

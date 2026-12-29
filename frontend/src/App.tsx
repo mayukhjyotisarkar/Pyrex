@@ -82,6 +82,7 @@ function AppShell() {
             <Route path="/character-select" element={<CharacterSelectPage />} />
             <Route path="/assessment" element={<AssessmentPage />} />
             <Route path="/evolution" element={<EvolutionPage />} />
+            <Route path="/shop" element={<EvolutionPage />} />
             <Route path="/leaderboard" element={<LeaderboardPage />} />
             <Route path="/events" element={<EventsPage />} />
             <Route path="/practice" element={<PracticePage />} />

@@ -43,10 +43,15 @@ function difficultyBadgeClasses(difficulty: string): string {
 
 interface DailyQuestsPanelProps {
   dailyQuests: DailyQuestsResponse | null | undefined;
+  currentXp: number;
   onRefreshNeeded?: () => void;
 }
 
-export function DailyQuestsPanel({ dailyQuests, onRefreshNeeded }: DailyQuestsPanelProps) {
+export function DailyQuestsPanel({
+  dailyQuests,
+  currentXp,
+  onRefreshNeeded,
+}: DailyQuestsPanelProps) {
   const headingId = useId();
   const prefersReducedMotion = useReducedMotion();
   const [collapsed, setCollapsed] = useState<boolean>(() => readInitialCollapsed());
@@ -95,10 +100,14 @@ export function DailyQuestsPanel({ dailyQuests, onRefreshNeeded }: DailyQuestsPa
     <section
       aria-labelledby={headingId}
       data-testid="daily-quests-panel"
-      className="mb-6 rounded-3xl border-2 border-[#263640] bg-[#131F24]/95 shadow-xl backdrop-blur-md"
+      className="daily-quests-glass relative isolate mb-6 overflow-hidden rounded-3xl border-2 border-[#263640] shadow-[0_20px_60px_rgba(0,0,0,0.28)]"
     >
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 rounded-[inherit] bg-gradient-to-br from-white/[0.08] via-transparent to-[#1CB0F6]/[0.06]"
+      />
       {/* Compact Collapsible Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
+      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-5">
         <div className="flex min-w-0 flex-wrap items-center gap-2.5">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#FF9600]/40 bg-[#0B101E] text-[#FF9600]">
             <ScrollText className="h-4 w-4" />
@@ -119,6 +128,10 @@ export function DailyQuestsPanel({ dailyQuests, onRefreshNeeded }: DailyQuestsPa
                 }`}
               >
                 {dailyQuests.completed_count}/{dailyQuests.total_count} Complete
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-lg border border-[#FF9600]/40 bg-[#FF9600]/10 px-2 py-0.5 text-[11px] font-extrabold tabular-nums text-[#FF9600]">
+                <img src="/xp-symbol.svg" alt="" aria-hidden="true" className="xp-symbol-glow h-5 w-5 shrink-0" />
+                {currentXp} XP
               </span>
               <span className="rounded-lg border border-[#FF9600]/40 bg-[#0B101E] px-2 py-0.5 text-[11px] font-extrabold tabular-nums text-[#FF9600]">
                 +{dailyQuests.total_xp_awarded}/{dailyQuests.total_raw_xp_possible} XP
@@ -148,7 +161,7 @@ export function DailyQuestsPanel({ dailyQuests, onRefreshNeeded }: DailyQuestsPa
 
       {/* Expanded 3-Slot Quest Grid */}
       {!collapsed && (
-        <div className="border-t border-[#263640] p-4 sm:p-5">
+        <div className="relative z-10 border-t border-[#263640] p-4 sm:p-5">
           <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
             {dailyQuests.quests.map((quest) => (
               <QuestCard
@@ -233,10 +246,10 @@ function QuestCard({
       data-testid={`daily-quest-slot-${quest.slot}`}
       className={`flex flex-col justify-between rounded-2xl border-2 p-4 transition-colors ${
         isCompleted
-          ? 'border-[#58CC02]/60 bg-[#142913]/85'
+          ? 'daily-quest-completed border-[#58CC02]/60'
           : isExpired
-            ? 'border-[#263640] bg-[#0B101E]/80 opacity-85'
-            : 'border-[#263640] bg-[#0B101E]'
+            ? 'daily-quest-expired border-[#263640] opacity-85'
+            : 'daily-quest-glass-card border-[#263640]/80 hover:border-[#1CB0F6]/50'
       }`}
     >
       <div>

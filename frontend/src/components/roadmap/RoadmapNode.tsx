@@ -13,6 +13,7 @@ interface RoadmapNodeProps {
   accentColor: string;
   onSelectLesson: (lesson: Lesson) => void;
   onSelectLocked: () => void;
+  floatDelay?: number;
 }
 
 export function RoadmapNode({
@@ -24,6 +25,7 @@ export function RoadmapNode({
   accentColor,
   onSelectLesson,
   onSelectLocked,
+  floatDelay = 0,
 }: RoadmapNodeProps) {
   const hintId = useId();
   const { isLight } = useTheme();
@@ -120,7 +122,8 @@ export function RoadmapNode({
           }
           aria-describedby={isLocked ? hintId : undefined}
           {...(isLocked ? ({ interestfor: hintId } as Record<string, string>) : {})}
-          className={`btn-3d group relative z-10 flex items-center justify-center rounded-full border-b-[6px] transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1CB0F6] active:border-b-0 ${sizeClass} ${getVisualClasses()}`}
+          style={{ animationDelay: `${floatDelay}s` }}
+          className={`lesson-node-platform lesson-node-float btn-3d group relative z-10 flex items-center justify-center rounded-full border-b-[6px] transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1CB0F6] active:border-b-0 ${sizeClass} ${getVisualClasses()}`}
         >
           {renderIcon()}
         </button>

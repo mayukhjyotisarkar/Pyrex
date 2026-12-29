@@ -16,6 +16,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(() => getStoredToken());
   const [isLoading, setIsLoading] = useState<boolean>(() => Boolean(getStoredToken()));
+  const [lives, setLives] = useState(5);
   const [showPostLoginWelcome, setShowPostLoginWelcome] = useState<boolean>(false);
   const [welcomeVariant, setWelcomeVariant] = useState<WelcomeAnimationVariant>('login');
   const [welcomeCourseTitle, setWelcomeCourseTitle] = useState<string | null>(null);
@@ -193,6 +194,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         token,
         isAuthenticated: Boolean(user && token),
         isLoading,
+        lives,
+        setLives,
         showPostLoginWelcome,
         welcomeVariant,
         welcomeCourseTitle,

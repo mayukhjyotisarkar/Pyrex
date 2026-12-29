@@ -16,9 +16,7 @@ import { AuthGateModal } from '../components/LessonModal';
 import { PixelHourglassLoader } from '../components/LottieWidgets';
 import { MascotGuideCard } from '../components/MascotStages';
 import { OwlMascot } from '../components/OwlMascot';
-import { RoadmapHeader } from '../components/roadmap/RoadmapHeader';
 import { RoadmapWorldSection } from '../components/roadmap/RoadmapWorldSection';
-import { StreakStatusDialog } from '../components/StreakStatusDialog';
 import { StudyMaterialReader } from '../components/StudyMaterialReader';
 import { useAuth } from '../context/useAuth';
 import { findActiveLessonId } from '../data/roadmapWorlds';
@@ -66,7 +64,6 @@ export function CurriculumPage() {
   const [error, setError] = useState<string | null>(null);
   const [gateModalModule, setGateModalModule] = useState<string | undefined>(undefined);
   const [gateOpen, setGateOpen] = useState(false);
-  const [streakDialogOpen, setStreakDialogOpen] = useState(false);
   const [lockedNotice, setLockedNotice] = useState<string | null>(null);
 
   const currentUserId = user?.id ?? null;
@@ -227,25 +224,8 @@ export function CurriculumPage() {
     }
   };
 
-  const handleJumpToWorld = (moduleId: number) => {
-    const el = worldRefs.current[moduleId];
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  };
-
   const activeUser = dashboard?.user ?? user;
-  const charInfo = dashboard?.character_info;
   const mascotInfo = dashboard?.mascot_current;
-
-  const totalLessonsCount =
-    dashboard?.total_lessons ?? modules.reduce((acc, m) => acc + m.lessons.length, 0);
-  const completedLessonsCount =
-    dashboard?.completed_lessons_count ??
-    modules.reduce((acc, m) => acc + m.lessons.filter((l) => l.is_completed).length, 0);
-  const overallProgressPct =
-    dashboard?.overall_progress_pct ??
-    (totalLessonsCount > 0 ? Math.round((completedLessonsCount / totalLessonsCount) * 100) : 0);
 
   const activeLessonId = findActiveLessonId(modules);
   const activeWorld =
@@ -253,38 +233,14 @@ export function CurriculumPage() {
     modules.find((m) => !m.is_locked) ??
     null;
 
-  const handleContinueActive = () => {
-    if (activeWorld && activeLessonId !== null) {
-      navigate(`/lesson/${activeWorld.id}/${activeLessonId}`);
-    } else if (dashboard?.next_lesson) {
-      navigate(`/lesson/${dashboard.next_lesson.module_id}/${dashboard.next_lesson.id}`);
-    }
-  };
-
   return (
     <div className="bg-pixel-grid min-h-screen bg-[#0B101E] pb-24 pt-6 text-slate-100">
       <div className="mx-auto max-w-5xl px-4 sm:px-6">
-        {/* Compact Gaming-Style Roadmap Header */}
-        <RoadmapHeader
-          isAuthenticated={isAuthenticated}
-          user={activeUser}
-          characterInfo={charInfo}
-          modules={modules}
-          completedLessonsCount={completedLessonsCount}
-          totalLessonsCount={totalLessonsCount}
-          overallProgressPct={overallProgressPct}
-          rankAllTime={dashboard?.rank_all_time}
-          activeWorldId={activeWorld?.id ?? null}
-          onJumpToWorld={handleJumpToWorld}
-          onContinueActive={handleContinueActive}
-          hasActiveLesson={Boolean(activeWorld && activeLessonId !== null)}
-          onOpenStreakDialog={isAuthenticated ? () => setStreakDialogOpen(true) : undefined}
-        />
-
         {/* Collapsible Daily Quests Panel (3 difficulty slots, automatic XP settlement) */}
         {isAuthenticated && dashboard?.daily_quests && (
           <DailyQuestsPanel
             dailyQuests={dashboard.daily_quests}
+            currentXp={activeUser?.xp ?? 0}
             onRefreshNeeded={() => setReloadNonce((n) => n + 1)}
           />
         )}
@@ -529,21 +485,6 @@ export function CurriculumPage() {
         moduleTitle={gateModalModule}
         onClose={() => setGateOpen(false)}
       />
-
-      {/* Native <dialog> Daily Streak, Calendar, Freeze & Timezone Controls */}
-      {isAuthenticated && (
-        <StreakStatusDialog
-          open={streakDialogOpen}
-          onClose={() => setStreakDialogOpen(false)}
-          initialSummary={dashboard?.streak_summary}
-          onUpdated={(updatedSummary) => {
-            setDashboard((prev) =>
-              prev ? { ...prev, streak_summary: updatedSummary } : prev
-            );
-            setReloadNonce((n) => n + 1);
-          }}
-        />
-      )}
 
       {/* Multi-Question Dynamic Chapter Quiz Modal */}
       <DynamicChapterQuizModal

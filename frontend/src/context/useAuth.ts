@@ -8,6 +8,8 @@ export interface AuthContextValue {
   token: string | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  lives: number;
+  setLives: (next: number | ((current: number) => number)) => void;
   showPostLoginWelcome: boolean;
   welcomeVariant: WelcomeAnimationVariant;
   welcomeCourseTitle: string | null;

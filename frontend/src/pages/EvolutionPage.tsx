@@ -11,7 +11,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { CharacterArt } from '../components/CharacterArt';
 import { PixelHourglassLoader, RetroCoinAnimation } from '../components/LottieWidgets';
 import { SpiritualMascot } from '../components/MascotStages';
@@ -27,6 +27,7 @@ export function EvolutionPage() {
   const { triggerCelebrate } = useMascot();
   const { isLight } = useTheme();
   const navigate = useNavigate();
+  const location = useLocation();
 
   const [data, setData] = useState<ProgressionResponse | null>(null);
   const [previewStage, setPreviewStage] = useState<number | null>(null);
@@ -60,6 +61,13 @@ export function EvolutionPage() {
       active = false;
     };
   }, [isAuthenticated]);
+
+  useEffect(() => {
+    if (location.pathname !== '/shop' || loading || !data) return;
+    window.requestAnimationFrame(() => {
+      document.getElementById('wardrobe-shop')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }, [data, loading, location.pathname]);
 
   const handleToggleCosmetic = async (cosmeticId: string, currentlyEquipped: boolean) => {
     setEquippingId(cosmeticId);
@@ -251,7 +259,7 @@ export function EvolutionPage() {
         </section>
 
         {/* 2. Wardrobe & Gadgets Locker */}
-        <section className="rounded-3xl border-2 border-[#263640] bg-[#131F24] p-6 shadow-xl sm:p-8">
+        <section id="wardrobe-shop" className="scroll-mt-24 rounded-3xl border-2 border-[#263640] bg-[#131F24] p-6 shadow-xl sm:p-8">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
             <div>
               <span className="inline-flex items-center gap-1.5 font-pixel text-[10px] uppercase tracking-wider text-[#1CB0F6]">

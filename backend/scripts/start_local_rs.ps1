@@ -55,8 +55,28 @@ if (-not $AlreadyListening) {
         & $MongodExe @MongodArgs
         exit $LASTEXITCODE
     }
-    Start-Process -FilePath $MongodExe -ArgumentList $MongodArgs -WindowStyle Hidden
-    Start-Sleep -Seconds 2
+    # Start-Process joins ArgumentList into one command line. Quote paths because
+    # the workspace directory can contain spaces (for example, `PYREX 😺`).
+    $MongodArgLine = '--config "{0}" --dbpath "{1}" --logpath "{2}" --logappend --port {3} --replSet "{4}"' -f `
+        $ConfigPath, $DataDir, $LogPath, $Port, $ReplSet
+    Start-Process -FilePath $MongodExe -ArgumentList $MongodArgLine -WindowStyle Hidden
+
+    $Deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        $tcp = $null
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $tcp.Connect("127.0.0.1", $Port)
+            $AlreadyListening = $true
+        } catch {
+            Start-Sleep -Milliseconds 500
+        } finally {
+            if ($tcp) { $tcp.Dispose() }
+        }
+    } while (-not $AlreadyListening -and [DateTime]::UtcNow -lt $Deadline)
+    if (-not $AlreadyListening) {
+        throw "mongod.exe did not start listening on 127.0.0.1:$Port within 30 seconds. Check $LogPath."
+    }
 } else {
     Write-Host "MongoDB is already listening on 127.0.0.1:$Port."
 }
@@ -82,7 +102,7 @@ deadline = time.time() + 30
 while time.time() < deadline:
     hello = client.admin.command("hello")
     if hello.get("isWritablePrimary") and hello.get("setName") == "$ReplSet":
-        print(f"Replica set '{ReplSet}' is PRIMARY and ready for ACID transactions on 127.0.0.1:$Port.")
+        print("Replica set '$ReplSet' is PRIMARY and ready for ACID transactions on 127.0.0.1:$Port.")
         sys.exit(0)
     time.sleep(0.5)
 

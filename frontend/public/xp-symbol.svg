@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="gold" x1="14" y1="7" x2="49" y2="57" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFF6A2" />
+      <stop offset=".42" stop-color="#FFC83D" />
+      <stop offset="1" stop-color="#C87816" />
+    </linearGradient>
+    <linearGradient id="goldSide" x1="39" y1="12" x2="52" y2="50" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E9A62B" />
+      <stop offset="1" stop-color="#8D4B12" />
+    </linearGradient>
+    <linearGradient id="energy" x1="24" y1="14" x2="41" y2="53" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D9FFFF" />
+      <stop offset=".36" stop-color="#54F5F2" />
+      <stop offset="1" stop-color="#138BC4" />
+    </linearGradient>
+    <filter id="glow" x="-35%" y="-35%" width="170%" height="170%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="2.2" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+  </defs>
+
+  <g filter="url(#glow)">
+    <!-- Stepped gold voxel frame -->
+    <path d="M24 3h16v11h-4v5h11v8h10v10H47v8H36v5h4v11H24V50h4v-5H17v-8H7V27h10v-8h11v-5h-4V3Z" fill="url(#gold)" />
+    <path d="M40 3v11h-4v5h11v8h10v10H47v8H36v5h4v11l7-5V48h9V37h6V25h-9v-9h-9V7l-4-4Z" fill="url(#goldSide)" opacity=".72" />
+
+    <!-- Cyan XP energy core -->
+    <path d="M27 16h10v8h5v16h-5v9H27v-9h-5V24h5v-8Z" fill="url(#energy)" />
+    <path d="M29 20h6v7h4v10h-4v8h-6v-8h-4V27h4v-7Z" fill="#087FAE" opacity=".6" />
+
+    <!-- Bright voxel bevels and center flare -->
+    <path d="M25 5h13v2H27v7h-2V5Zm-7 22h7v2h-5v6h-2v-8Zm21 0h7v8h-2v-6h-5v-2ZM25 50h2v7h11v2H25V50Z" fill="#FFF7B7" opacity=".9" />
+    <path d="M32 25.5 34.2 30l4.8 2-4.8 2-2.2 4.5L29.8 34 25 32l4.8-2 2.2-4.5Z" fill="#F8FFFF" />
+  </g>
+</svg>
