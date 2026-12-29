@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { DailyQuestsPanel } from '../components/DailyQuestsPanel';
 import { DynamicChapterQuizModal } from '../components/DynamicChapterQuizModal';
 import { AuthGateModal } from '../components/LessonModal';
 import { PixelHourglassLoader } from '../components/LottieWidgets';
@@ -17,6 +18,7 @@ import { MascotGuideCard } from '../components/MascotStages';
 import { OwlMascot } from '../components/OwlMascot';
 import { RoadmapHeader } from '../components/roadmap/RoadmapHeader';
 import { RoadmapWorldSection } from '../components/roadmap/RoadmapWorldSection';
+import { StreakStatusDialog } from '../components/StreakStatusDialog';
 import { StudyMaterialReader } from '../components/StudyMaterialReader';
 import { useAuth } from '../context/useAuth';
 import { findActiveLessonId } from '../data/roadmapWorlds';
@@ -64,6 +66,7 @@ export function CurriculumPage() {
   const [error, setError] = useState<string | null>(null);
   const [gateModalModule, setGateModalModule] = useState<string | undefined>(undefined);
   const [gateOpen, setGateOpen] = useState(false);
+  const [streakDialogOpen, setStreakDialogOpen] = useState(false);
   const [lockedNotice, setLockedNotice] = useState<string | null>(null);
 
   const currentUserId = user?.id ?? null;
@@ -72,7 +75,7 @@ export function CurriculumPage() {
       ? exploredScope.ids
       : getExploredModuleIds(currentUserId);
 
-  const requestKey = `${isAuthenticated}-${user?.id ?? 'guest'}-${user?.xp ?? 0}-${reloadNonce}`;
+  const requestKey = `${isAuthenticated}-${user?.id ?? 'guest'}-${user?.xp ?? 0}-${user?.timezone ?? 'UTC'}-${user?.streak ?? 0}-${reloadNonce}`;
   const loading = loadedKey !== requestKey;
   const showFullLoader = loading && modules.length === 0;
 
@@ -275,7 +278,16 @@ export function CurriculumPage() {
           onJumpToWorld={handleJumpToWorld}
           onContinueActive={handleContinueActive}
           hasActiveLesson={Boolean(activeWorld && activeLessonId !== null)}
+          onOpenStreakDialog={isAuthenticated ? () => setStreakDialogOpen(true) : undefined}
         />
+
+        {/* Collapsible Daily Quests Panel (3 difficulty slots, automatic XP settlement) */}
+        {isAuthenticated && dashboard?.daily_quests && (
+          <DailyQuestsPanel
+            dailyQuests={dashboard.daily_quests}
+            onRefreshNeeded={() => setReloadNonce((n) => n + 1)}
+          />
+        )}
 
         {/* Onboarding Nudge if character or skill assessment not done yet */}
         {isAuthenticated && activeUser && (!activeUser.character_class || !activeUser.assessment_completed) && (
@@ -517,6 +529,21 @@ export function CurriculumPage() {
         moduleTitle={gateModalModule}
         onClose={() => setGateOpen(false)}
       />
+
+      {/* Native <dialog> Daily Streak, Calendar, Freeze & Timezone Controls */}
+      {isAuthenticated && (
+        <StreakStatusDialog
+          open={streakDialogOpen}
+          onClose={() => setStreakDialogOpen(false)}
+          initialSummary={dashboard?.streak_summary}
+          onUpdated={(updatedSummary) => {
+            setDashboard((prev) =>
+              prev ? { ...prev, streak_summary: updatedSummary } : prev
+            );
+            setReloadNonce((n) => n + 1);
+          }}
+        />
+      )}
 
       {/* Multi-Question Dynamic Chapter Quiz Modal */}
       <DynamicChapterQuizModal

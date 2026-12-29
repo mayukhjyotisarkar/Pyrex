@@ -26,12 +26,123 @@ export interface CosmeticItem {
   equipped: boolean;
 }
 
+export interface RecentDayStatus {
+  date: string;
+  weekday: string;
+  state: 'completed' | 'frozen' | 'freeze_pending' | 'today_pending' | 'missed' | string;
+}
+
+export interface StreakSummary {
+  current_streak: number;
+  longest_streak: number;
+  status:
+    | 'completed_today'
+    | 'active_pending_today'
+    | 'freeze_protected'
+    | 'expired'
+    | 'not_started'
+    | string;
+  at_risk: boolean;
+  qualified_today: boolean;
+  last_qualifying_date: string | null;
+  timezone: string;
+  timezone_manually_set: boolean;
+  timezone_can_change_at: string | null;
+  streak_freezes: number;
+  max_streak_freezes: number;
+  auto_freeze_enabled: boolean;
+  freezes_needed_to_save: number;
+  pending_freeze_date: string | null;
+  pending_freeze_timezone: string | null;
+  next_freeze_refill_at_streak: number;
+  recent_days: RecentDayStatus[];
+}
+
+export interface StreakUpdate {
+  qualified_today: boolean;
+  current_streak: number;
+  longest_streak: number;
+  previous_streak: number;
+  streak_incremented: boolean;
+  streak_reset: boolean;
+  freeze_used: boolean;
+  freeze_protected_date: string | null;
+  freeze_protected_timezone: string | null;
+  freeze_refilled: boolean;
+  streak_freezes: number;
+  max_streak_freezes: number;
+}
+
+export interface TimezonePreferencesResponse {
+  streak_summary: StreakSummary;
+  user: User;
+}
+
+export interface DailyQuestItem {
+  quest_id: string;
+  local_date: string;
+  timezone: string;
+  slot: number;
+  template_id: string;
+  category: string;
+  difficulty: 'easy' | 'medium' | 'hard' | string;
+  title: string;
+  description: string;
+  target: number;
+  progress: number;
+  xp_reward: number;
+  xp_awarded: number;
+  xp_cap_notice: string;
+  status: 'active' | 'completed' | 'expired' | string;
+  assigned_at: string;
+  completed_at: string | null;
+  expires_at: string;
+  xp_transaction_id: number | null;
+}
+
+export interface DailyQuestsResponse {
+  local_date: string;
+  timezone: string;
+  resets_at: string;
+  seconds_until_reset: number;
+  completed_count: number;
+  total_count: number;
+  total_raw_xp_possible: number;
+  total_xp_awarded: number;
+  quests: DailyQuestItem[];
+  recent_expired: DailyQuestItem[];
+}
+
+export interface QuestProgressDelta {
+  quest_id: string;
+  slot: number;
+  template_id: string;
+  difficulty: string;
+  title: string;
+  progress_before: number;
+  progress_after: number;
+  target: number;
+  just_completed: boolean;
+  raw_xp_reward: number;
+  xp_awarded: number;
+  xp_cap_notice?: string | null;
+  xp_transaction_id?: number | null;
+}
+
 export interface User {
   id: number;
   email: string;
   username: string;
   xp: number;
   streak: number;
+  longest_streak?: number;
+  streak_status?: string;
+  streak_freezes?: number;
+  max_streak_freezes?: number;
+  auto_freeze_enabled?: boolean;
+  timezone?: string;
+  timezone_manually_set?: boolean;
+  qualified_today?: boolean;
   avatar_color: string;
   character_class: string | null;
   skill_self_rating: string | null;
@@ -242,6 +353,9 @@ export interface DynamicQuizSubmitResponse {
   mascot_stage: number | null;
   unlocked_next_module: number | null;
   new_achievements: AchievementItem[];
+  streak_update?: StreakUpdate | null;
+  quests_updated?: QuestProgressDelta[];
+  quest_xp_awarded?: number;
   user?: User | null;
 }
 
@@ -264,6 +378,9 @@ export interface LessonSubmitResponse {
   mascot_stage: number | null;
   unlocked_next_module: number | null;
   new_achievements: AchievementItem[];
+  streak_update?: StreakUpdate | null;
+  quests_updated?: QuestProgressDelta[];
+  quest_xp_awarded?: number;
   user?: User | null;
 }
 
@@ -310,6 +427,9 @@ export interface AssessmentSubmitResponse {
   mascot_message: string;
   user: User;
   new_achievements: AchievementItem[];
+  streak_update?: StreakUpdate | null;
+  quests_updated?: QuestProgressDelta[];
+  quest_xp_awarded?: number;
 }
 
 export interface MascotStageInfo {
@@ -358,6 +478,8 @@ export interface DashboardResponse {
   recent_xp: XPTransaction[];
   achievements: AchievementItem[];
   rank_all_time: number | null;
+  streak_summary?: StreakSummary | null;
+  daily_quests?: DailyQuestsResponse | null;
 }
 
 export interface ProgressionResponse {
@@ -456,6 +578,9 @@ export interface EventSubmitResponse {
   user: User;
   leaderboard: EventRanking[];
   new_achievements: AchievementItem[];
+  streak_update?: StreakUpdate | null;
+  quests_updated?: QuestProgressDelta[];
+  quest_xp_awarded?: number;
 }
 
 export interface CommunityPost {

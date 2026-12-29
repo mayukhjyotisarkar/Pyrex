@@ -58,7 +58,15 @@ from models import (
     UserAchievementDoc,
     UserDoc,
 )
-from progression_service import complete_lesson_in_session
+from progression_service import complete_lesson_in_session, compute_unlocked_module_ids
+from quest_service import (
+    DailyQuestsSnapshot,
+    QuestActivityEvent,
+    QuestProgressDelta,
+    ensure_question_hash,
+    get_or_assign_daily_quests,
+    record_quest_progress_in_session,
+)
 from question_generator import (
     generate_dynamic_questions,
     grade_dynamic_question,
@@ -84,6 +92,8 @@ from schemas import (
     CurriculumChapterSummaryOut,
     CurriculumOut,
     CurriculumSourceOut,
+    DailyQuestOut,
+    DailyQuestsOut,
     DashboardOut,
     DynamicQuestionGradeOut,
     DynamicQuestionOut,
@@ -107,7 +117,13 @@ from schemas import (
     ModuleOut,
     ModuleStudyMaterialOut,
     ProgressionOut,
+    QuestProgressDeltaOut,
+    RecentDayStatusOut,
+    StreakSummaryOut,
+    StreakUpdateOut,
     StudySectionOut,
+    TimezonePreferencesRequest,
+    TimezonePreferencesResponse,
     TokenResponse,
     UserLogin,
     UserOut,
@@ -116,6 +132,17 @@ from schemas import (
     XPTransactionOut,
 )
 from seed import seed_curriculum, seed_demo_ecosystem, seed_events
+from streak_service import (
+    InvalidTimezoneError,
+    StreakActivityOutcome,
+    StreakStatus,
+    TimezoneCooldownError,
+    evaluate_streak_status,
+    get_streak_status,
+    is_qualifying_activity,
+    record_qualifying_activity_in_session,
+    update_user_streak_preferences,
+)
 from xp_service import (
     CHAPTER_QUIZ_FULL_XP_LIMIT,
     CHAPTER_QUIZ_HALF_XP_LIMIT,
@@ -288,40 +315,7 @@ def _all_modules_sorted(db: Database[dict[str, Any]]) -> list[ModuleDoc]:
     ]
 
 
-def _compute_unlocked_module_ids(
-    modules: list[ModuleDoc], user: UserDoc | None, completed_ids: set[int]
-) -> set[int]:
-    """
-    Strictly compute unlocked levels on the backend:
-    - Level 1 is unlocked for everyone (including guests).
-    - Authenticated users unlock all levels <= assessed_level.
-    - Completing a level's Star Milestone lesson (or all its lessons) unlocks the next level.
-    """
-    unlocked: set[int] = set()
-    if not modules:
-        return unlocked
-
-    # Level 1 is always accessible
-    unlocked.add(modules[0].id)
-    if user is None:
-        return unlocked
-
-    assessed = max(1, int(user.assessed_level))
-    for idx, mod in enumerate(modules):
-        if mod.order_index <= assessed:
-            unlocked.add(mod.id)
-        if idx > 0:
-            prev_mod = modules[idx - 1]
-            milestone_lessons = [l for l in prev_mod.lessons if l.is_milestone]
-            prev_cleared = (
-                any(l.id in completed_ids for l in milestone_lessons)
-                if milestone_lessons
-                else all(l.id in completed_ids for l in prev_mod.lessons)
-            )
-            if prev_cleared:
-                unlocked.add(mod.id)
-
-    return unlocked
+_compute_unlocked_module_ids = compute_unlocked_module_ids
 
 
 def _grant_achievement(
@@ -433,17 +427,108 @@ def _build_mascot_stage(stage_num: int) -> MascotStageOut:
     return MascotStageOut(**MASCOT_STAGES[idx])
 
 
+def _serialize_streak_summary(st: StreakStatus) -> StreakSummaryOut:
+    return StreakSummaryOut(
+        current_streak=st.current_streak,
+        longest_streak=st.longest_streak,
+        status=st.status,
+        at_risk=st.at_risk,
+        qualified_today=st.qualified_today,
+        last_qualifying_date=st.last_qualifying_date,
+        timezone=st.timezone,
+        timezone_manually_set=st.timezone_manually_set,
+        timezone_can_change_at=st.timezone_can_change_at,
+        streak_freezes=st.streak_freezes,
+        max_streak_freezes=st.max_streak_freezes,
+        auto_freeze_enabled=st.auto_freeze_enabled,
+        freezes_needed_to_save=st.freezes_needed_to_save,
+        pending_freeze_date=st.pending_freeze_date,
+        pending_freeze_timezone=st.pending_freeze_timezone,
+        next_freeze_refill_at_streak=st.next_freeze_refill_at_streak,
+        recent_days=[
+            RecentDayStatusOut(date=d.date, weekday=d.weekday, state=d.state)
+            for d in st.recent_days
+        ],
+    )
+
+
+def _serialize_streak_update(out: StreakActivityOutcome) -> StreakUpdateOut:
+    return StreakUpdateOut(
+        qualified_today=out.qualified_today,
+        current_streak=out.current_streak,
+        longest_streak=out.longest_streak,
+        previous_streak=out.previous_streak,
+        streak_incremented=out.streak_incremented,
+        streak_reset=out.streak_reset,
+        freeze_used=out.freeze_used,
+        freeze_protected_date=out.freeze_protected_date,
+        freeze_protected_timezone=out.freeze_protected_timezone,
+        freeze_refilled=out.freeze_refilled,
+        streak_freezes=out.streak_freezes,
+        max_streak_freezes=out.max_streak_freezes,
+    )
+
+
+def _serialize_daily_quests(snap: DailyQuestsSnapshot) -> DailyQuestsOut:
+    return DailyQuestsOut(
+        local_date=snap.local_date,
+        timezone=snap.timezone,
+        resets_at=snap.resets_at,
+        seconds_until_reset=snap.seconds_until_reset,
+        completed_count=snap.completed_count,
+        total_count=snap.total_count,
+        total_raw_xp_possible=snap.total_raw_xp_possible,
+        total_xp_awarded=snap.total_xp_awarded,
+        quests=[DailyQuestOut(**q.model_dump()) for q in snap.quests],
+        recent_expired=[DailyQuestOut(**q.model_dump()) for q in snap.recent_expired],
+    )
+
+
+def _serialize_quest_deltas(deltas: list[QuestProgressDelta]) -> list[QuestProgressDeltaOut]:
+    return [
+        QuestProgressDeltaOut(
+            quest_id=d.quest_id,
+            slot=d.slot,
+            template_id=d.template_id,
+            difficulty=d.difficulty,
+            title=d.title,
+            progress_before=d.progress_before,
+            progress_after=d.progress_after,
+            target=d.target,
+            just_completed=d.just_completed,
+            raw_xp_reward=d.raw_xp_reward,
+            xp_awarded=d.xp_awarded,
+            xp_cap_notice=d.xp_cap_notice,
+            xp_transaction_id=d.xp_transaction_id,
+        )
+        for d in deltas
+    ]
+
+
+def _merge_achievements(
+    existing: list[AchievementOut], additions: list[AchievementOut]
+) -> list[AchievementOut]:
+    seen = {a.id for a in existing}
+    merged = list(existing)
+    for item in additions:
+        if item.id not in seen:
+            seen.add(item.id)
+            merged.append(item)
+    return merged
+
+
 def _build_user_out(
     db: Database[dict[str, Any]],
     user: UserDoc,
     *,
     session: ClientSession | None = None,
+    now_utc: datetime | None = None,
 ) -> UserOut:
     completed_ids = _completed_lesson_ids(db, user, session=session)
     modules = _all_modules_sorted(db)
     active_lesson_ids = {l.id for m in modules for l in m.lessons}
     active_completed_ids = completed_ids & active_lesson_ids
-    unlocked_ids = sorted(_compute_unlocked_module_ids(modules, user, active_completed_ids))
+    unlocked_ids = sorted(compute_unlocked_module_ids(modules, user, active_completed_ids))
     lvl = compute_level_info(user.xp)
     ach_ids = [
         doc["achievement_id"]
@@ -453,13 +538,27 @@ def _build_user_out(
             session=session,
         )
     ]
+    activity_logs = list(
+        db["daily_activity_log"]
+        .find({"user_id": user.id}, {"_id": 0}, session=session)
+        .sort("local_date", DESCENDING)
+    )
+    streak_st = evaluate_streak_status(user, activity_logs, now_utc=now_utc)
 
     return UserOut(
         id=user.id,
         email=user.email,
         username=user.username,
         xp=user.xp,
-        streak=user.streak,
+        streak=streak_st.current_streak,
+        longest_streak=streak_st.longest_streak,
+        streak_status=streak_st.status,
+        streak_freezes=streak_st.streak_freezes,
+        max_streak_freezes=streak_st.max_streak_freezes,
+        auto_freeze_enabled=streak_st.auto_freeze_enabled,
+        timezone=streak_st.timezone,
+        timezone_manually_set=streak_st.timezone_manually_set,
+        qualified_today=streak_st.qualified_today,
         avatar_color=user.avatar_color,
         character_class=user.character_class,
         skill_self_rating=user.skill_self_rating,
@@ -770,7 +869,8 @@ def register(
             hashed_password=pw_hash,
             xp=0,
             last_xp_at=now,
-            streak=1,
+            streak=0,
+            longest_streak=0,
             created_at=now,
         )
         db["users"].insert_one(user_doc.model_dump(), session=sess)
@@ -1077,6 +1177,7 @@ def submit_assessment(
         )
 
     tx_id_holder: list[int] = []
+    quest_tx_id_holders: dict[str, list[int]] = {}
 
     def _assessment_tx(sess: ClientSession) -> AssessmentSubmitResponse:
         if idem_key:
@@ -1101,6 +1202,7 @@ def submit_assessment(
 
         xp_awarded = 0
         xp_cap_notice: str | None = None
+        assessment_xp_tx_id: int | None = None
         new_achievements: list[AchievementOut] = []
 
         # Only award first-time assessment XP when passed with at least 1 correct answer;
@@ -1128,7 +1230,8 @@ def submit_assessment(
             )
             xp_awarded = grant.xp_awarded
             xp_cap_notice = grant.xp_cap_notice
-            new_achievements.extend(grant.new_achievements)
+            assessment_xp_tx_id = grant.transaction_id
+            new_achievements = _merge_achievements(new_achievements, grant.new_achievements)
 
         db["users"].update_one(
             {"id": current_user.id},
@@ -1147,7 +1250,7 @@ def submit_assessment(
             _grant_cosmetic_in_session(db, sess, current_user.id, "emerald_scarf")
             ach = grant_achievement_in_session(db, sess, current_user.id, "trial_tested")
             if ach:
-                new_achievements.append(ach)
+                new_achievements = _merge_achievements(new_achievements, [ach])
 
         db["assessments"].update_one(
             {"id": assessment.id},
@@ -1163,6 +1266,45 @@ def submit_assessment(
             },
             session=sess,
         )
+
+        streak_update_out: StreakUpdateOut | None = None
+        quests_updated_out: list[QuestProgressDeltaOut] = []
+        quest_xp_awarded = 0
+
+        if passed and evaluation["score"] > 0:
+            if is_qualifying_activity("assessment", passed=True, score=evaluation["score"]):
+                s_out = record_qualifying_activity_in_session(
+                    db,
+                    sess,
+                    user_id=current_user.id,
+                    activity_type="assessment",
+                    activity_ref=f"assessment:{assessment.id}",
+                    now_utc=now,
+                )
+                streak_update_out = _serialize_streak_update(s_out)
+                new_achievements = _merge_achievements(new_achievements, s_out.new_achievements)
+
+            q_out = record_quest_progress_in_session(
+                db,
+                sess,
+                user_id=current_user.id,
+                event=QuestActivityEvent(
+                    activity_type="assessment",
+                    activity_ref=f"assessment:{assessment.id}",
+                    passed=True,
+                    total_questions=evaluation["total_questions"],
+                    correct_count=evaluation["score"],
+                    question_results=tuple(evaluation.get("question_results", ())),
+                    xp_earned=xp_awarded,
+                    xp_source="assessment" if xp_awarded > 0 else "",
+                    xp_transaction_id=assessment_xp_tx_id,
+                ),
+                now_utc=now,
+                tx_id_holders=quest_tx_id_holders,
+            )
+            quests_updated_out = _serialize_quest_deltas(q_out.deltas)
+            quest_xp_awarded = q_out.total_quest_xp_awarded
+            new_achievements = _merge_achievements(new_achievements, q_out.new_achievements)
 
         refreshed = db["users"].find_one({"id": current_user.id}, session=sess)
         updated_user = UserDoc.model_validate(refreshed)
@@ -1180,8 +1322,11 @@ def submit_assessment(
             xp_awarded=xp_awarded,
             xp_cap_notice=xp_cap_notice,
             mascot_message=mascot_msg,
-            user=_build_user_out(db, updated_user, session=sess),
+            user=_build_user_out(db, updated_user, session=sess, now_utc=now),
             new_achievements=new_achievements,
+            streak_update=streak_update_out,
+            quests_updated=quests_updated_out,
+            quest_xp_awarded=quest_xp_awarded,
         )
         if idem_key:
             save_idempotency_response_in_session(
@@ -1205,6 +1350,7 @@ def submit_assessment(
             request_hash=req_hash,
             response_validator=AssessmentSubmitResponse.model_validate,
             tx_id_holder=tx_id_holder,
+            quest_tx_id_holders=quest_tx_id_holders,
         )
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -1213,6 +1359,71 @@ def submit_assessment(
             status_code=status.HTTP_409_CONFLICT,
             detail="This assessment session has already been submitted.",
         ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Phase 2D: Daily Streak & Daily Quests Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/streak", response_model=StreakSummaryOut)
+def get_my_streak(
+    current_user: UserDoc = Depends(get_current_user),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    """Return read-only live streak status, 7-day activity calendar, freezes, and timezone state."""
+    return _serialize_streak_summary(get_streak_status(db, current_user.id))
+
+
+@app.post("/api/profile/timezone", response_model=TimezonePreferencesResponse)
+def update_my_timezone_preferences(
+    payload: TimezonePreferencesRequest,
+    request: Request,
+    current_user: UserDoc = Depends(get_current_user),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    """Atomically update validated IANA timezone and/or auto-freeze preference."""
+    _enforce_rate_limit(request, "profile_timezone", max_requests=30, window_seconds=60)
+    try:
+        updated_streak = update_user_streak_preferences(
+            db,
+            user_id=current_user.id,
+            timezone_name=payload.timezone,
+            auto_detected=payload.auto_detected,
+            auto_freeze_enabled=payload.auto_freeze_enabled,
+        )
+    except InvalidTimezoneError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except TimezoneCooldownError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"{exc} Next manual change allowed after {exc.can_change_at.isoformat()}.",
+        ) from exc
+
+    refreshed_raw = db["users"].find_one({"id": current_user.id})
+    refreshed_user = UserDoc.model_validate(refreshed_raw) if refreshed_raw else current_user
+    return TimezonePreferencesResponse(
+        streak_summary=_serialize_streak_summary(updated_streak),
+        user=_build_user_out(db, refreshed_user),
+    )
+
+
+@app.get("/api/quests/daily", response_model=DailyQuestsOut)
+def get_my_daily_quests(
+    include_recent_expired: bool = Query(default=True),
+    current_user: UserDoc = Depends(get_current_user),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    """Return today's 3 server-assigned daily quests (lazily initialized per local calendar day)."""
+    snapshot = get_or_assign_daily_quests(
+        db,
+        user_id=current_user.id,
+        include_recent_expired=include_recent_expired,
+    )
+    return _serialize_daily_quests(snapshot)
 
 
 # ---------------------------------------------------------------------------
@@ -1274,6 +1485,10 @@ def get_dashboard(
 
     # Compute current all-time rank using the exact same tie-break as /api/leaderboard
     rank_all_time = _all_time_rank_for_user(db, current_user)
+    streak_summary = _serialize_streak_summary(get_streak_status(db, current_user.id))
+    daily_quests = _serialize_daily_quests(
+        get_or_assign_daily_quests(db, user_id=current_user.id, include_recent_expired=True)
+    )
 
     user_out = _build_user_out(db, current_user)
     return DashboardOut(
@@ -1287,6 +1502,8 @@ def get_dashboard(
         recent_xp=recent_txs,
         achievements=_user_achievements_list(db, current_user.id),
         rank_all_time=rank_all_time,
+        streak_summary=streak_summary,
+        daily_quests=daily_quests,
     )
 
 
@@ -1630,6 +1847,7 @@ def submit_dynamic_quiz(
     # Grade all questions outside transaction so sandbox execution never holds DB locks
     ans_map = {a.question_id: a for a in payload.answers}
     results: list[DynamicQuestionGradeOut] = []
+    quiz_q_results: list[dict[str, Any]] = []
     correct_count = 0
     for q in session.questions:
         ans = ans_map.get(q.id)
@@ -1639,8 +1857,16 @@ def submit_dynamic_quiz(
             text_answer=ans.text_answer if ans else None,
             code=ans.code if ans else None,
         )
-        if graded["correct"]:
+        is_ok = bool(graded["correct"])
+        if is_ok:
             correct_count += 1
+        quiz_q_results.append(
+            {
+                "question_type": q.question_type,
+                "question_hash": ensure_question_hash(q, scope_prefix=f"quiz:{session.id}"),
+                "correct": is_ok,
+            }
+        )
         results.append(DynamicQuestionGradeOut(**graded))
 
     total_questions = len(session.questions)
@@ -1648,6 +1874,7 @@ def submit_dynamic_quiz(
     passed = accuracy_pct >= 60 if total_questions > 1 else correct_count == total_questions
     now = datetime.now(timezone.utc)
     tx_id_holder: list[int] = []
+    quest_tx_id_holders: dict[str, list[int]] = {}
 
     def _quiz_submit_tx(sess: ClientSession) -> DynamicQuizSubmitResponse:
         if user is not None and idem_key:
@@ -1675,6 +1902,9 @@ def submit_dynamic_quiz(
         unlocked_next_module: int | None = None
         new_achievements: list[AchievementOut] = []
         updated_user: UserDoc | None = user
+        streak_update_out: StreakUpdateOut | None = None
+        quests_updated_out: list[QuestProgressDeltaOut] = []
+        quest_xp_awarded = 0
 
         if session.lesson_id is not None and lesson is not None:
             if passed:
@@ -1707,7 +1937,71 @@ def submit_dynamic_quiz(
                     evolution_stage = outcome.evolution_stage
                     mascot_stage = outcome.mascot_stage
                     unlocked_next_module = outcome.unlocked_next_module
-                    new_achievements = outcome.new_achievements
+                    new_achievements = list(outcome.new_achievements)
+
+                    first_comp = not outcome.already_completed
+                    solved_types = [
+                        r["question_type"] for r in quiz_q_results if r["correct"]
+                    ]
+                    qualifies_lesson_streak = first_comp or any(
+                        is_qualifying_activity(
+                            "lesson",
+                            passed=True,
+                            first_completion=False,
+                            question_type=qt,
+                        )
+                        for qt in solved_types
+                    )
+                    if qualifies_lesson_streak:
+                        s_out = record_qualifying_activity_in_session(
+                            db,
+                            sess,
+                            user_id=user.id,
+                            activity_type="lesson",
+                            activity_ref=(
+                                f"lesson:{lesson.id}"
+                                if first_comp
+                                else f"lesson_practice:{lesson.id}:{session.id}"
+                            ),
+                            now_utc=now,
+                        )
+                        streak_update_out = _serialize_streak_update(s_out)
+                        new_achievements = _merge_achievements(
+                            new_achievements, s_out.new_achievements
+                        )
+
+                    q_out = record_quest_progress_in_session(
+                        db,
+                        sess,
+                        user_id=user.id,
+                        event=QuestActivityEvent(
+                            activity_type="lesson",
+                            activity_ref=f"lesson:{lesson.id}:{session.id}",
+                            passed=True,
+                            first_completion=first_comp,
+                            is_milestone=lesson.is_milestone,
+                            lesson_id=lesson.id,
+                            total_questions=total_questions,
+                            correct_count=correct_count,
+                            question_results=tuple(quiz_q_results),
+                            xp_earned=outcome.xp_earned,
+                            xp_source="lesson" if outcome.xp_earned > 0 else "",
+                            xp_transaction_id=outcome.transaction_id,
+                        ),
+                        now_utc=now,
+                        tx_id_holders=quest_tx_id_holders,
+                    )
+                    updated_user = q_out.user
+                    quests_updated_out = _serialize_quest_deltas(q_out.deltas)
+                    quest_xp_awarded = q_out.total_quest_xp_awarded
+                    leveled_up = leveled_up or q_out.leveled_up
+                    evolved = evolved or q_out.evolved
+                    new_level = q_out.new_level
+                    evolution_stage = q_out.evolution_stage
+                    mascot_stage = q_out.mascot_stage
+                    new_achievements = _merge_achievements(
+                        new_achievements, q_out.new_achievements
+                    )
                 else:
                     claim = db["quiz_sessions"].update_one(
                         {"id": session.id, "submitted_at": None},
@@ -1793,7 +2087,7 @@ def submit_dynamic_quiz(
                     evolved = grant.evolved
                     evolution_stage = grant.evolution_stage
                     mascot_stage = grant.mascot_stage
-                    new_achievements = grant.new_achievements
+                    new_achievements = list(grant.new_achievements)
                     reward_kind = (
                         "capped"
                         if grant.capped
@@ -1810,6 +2104,52 @@ def submit_dynamic_quiz(
                             }
                         },
                         session=sess,
+                    )
+
+                    if is_qualifying_activity(
+                        "quiz", passed=True, total_questions=total_questions
+                    ):
+                        s_out = record_qualifying_activity_in_session(
+                            db,
+                            sess,
+                            user_id=user.id,
+                            activity_type="quiz",
+                            activity_ref=f"quiz_session:{session.id}",
+                            now_utc=now,
+                        )
+                        streak_update_out = _serialize_streak_update(s_out)
+                        new_achievements = _merge_achievements(
+                            new_achievements, s_out.new_achievements
+                        )
+
+                    q_out = record_quest_progress_in_session(
+                        db,
+                        sess,
+                        user_id=user.id,
+                        event=QuestActivityEvent(
+                            activity_type="quiz",
+                            activity_ref=f"quiz_session:{session.id}",
+                            passed=True,
+                            total_questions=total_questions,
+                            correct_count=correct_count,
+                            question_results=tuple(quiz_q_results),
+                            xp_earned=xp_earned,
+                            xp_source="quiz" if xp_earned > 0 else "",
+                            xp_transaction_id=grant.transaction_id,
+                        ),
+                        now_utc=now,
+                        tx_id_holders=quest_tx_id_holders,
+                    )
+                    updated_user = q_out.user
+                    quests_updated_out = _serialize_quest_deltas(q_out.deltas)
+                    quest_xp_awarded = q_out.total_quest_xp_awarded
+                    leveled_up = leveled_up or q_out.leveled_up
+                    evolved = evolved or q_out.evolved
+                    new_level = q_out.new_level
+                    evolution_stage = q_out.evolution_stage
+                    mascot_stage = q_out.mascot_stage
+                    new_achievements = _merge_achievements(
+                        new_achievements, q_out.new_achievements
                     )
                 else:
                     xp_earned = base_quiz_xp
@@ -1841,7 +2181,7 @@ def submit_dynamic_quiz(
                 f"You scored {correct_count}/{total_questions} ({accuracy_pct}%). Review the feedback and try a fresh set of questions!"
             )
 
-        user_out = _build_user_out(db, updated_user, session=sess) if updated_user else None
+        user_out = _build_user_out(db, updated_user, session=sess, now_utc=now) if updated_user else None
         response = DynamicQuizSubmitResponse(
             session_id=session.id,
             module_id=module.id,
@@ -1865,6 +2205,9 @@ def submit_dynamic_quiz(
             mascot_stage=mascot_stage,
             unlocked_next_module=unlocked_next_module,
             new_achievements=new_achievements,
+            streak_update=streak_update_out,
+            quests_updated=quests_updated_out,
+            quest_xp_awarded=quest_xp_awarded,
             user=user_out,
         )
         if user is not None and idem_key and (passed or session.lesson_id is None):
@@ -1889,6 +2232,7 @@ def submit_dynamic_quiz(
             request_hash=req_hash,
             response_validator=DynamicQuizSubmitResponse.model_validate,
             tx_id_holder=tx_id_holder,
+            quest_tx_id_holders=quest_tx_id_holders,
         )
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -2117,6 +2461,7 @@ def submit_lesson(
     correct = False
     mascot_feedback = ""
     explanation = ""
+    target_q: DynamicQuestionDoc | None = None
 
     # Grade answer outside transaction so sandbox execution never holds DB locks
     if payload.session_id is not None:
@@ -2296,6 +2641,26 @@ def submit_lesson(
         )
 
     tx_id_holder: list[int] = []
+    quest_tx_id_holders: dict[str, list[int]] = {}
+
+    if target_q is not None:
+        lesson_q_type = target_q.question_type
+        lesson_q_results = (
+            {
+                "question_type": target_q.question_type,
+                "question_hash": ensure_question_hash(target_q, scope_prefix=f"lesson:{lesson.id}"),
+                "correct": True,
+            },
+        )
+    else:
+        lesson_q_type = "code" if lesson.expected_output else lesson.lesson_type
+        lesson_q_results = (
+            {
+                "question_type": lesson_q_type,
+                "question_hash": ensure_question_hash(lesson, scope_prefix=f"static_lesson:{lesson.id}"),
+                "correct": True,
+            },
+        )
 
     def _lesson_submit_tx(sess: ClientSession) -> LessonSubmitResponse:
         if idem_key:
@@ -2327,6 +2692,56 @@ def submit_lesson(
             tx_id_holder=tx_id_holder,
         )
 
+        new_achievements = list(outcome.new_achievements)
+        streak_update_out: StreakUpdateOut | None = None
+        first_comp = not outcome.already_completed
+        if is_qualifying_activity(
+            "lesson",
+            passed=True,
+            first_completion=first_comp,
+            question_type=lesson_q_type,
+        ):
+            s_out = record_qualifying_activity_in_session(
+                db,
+                sess,
+                user_id=user.id,
+                activity_type="lesson",
+                activity_ref=(
+                    f"lesson:{lesson.id}"
+                    if first_comp
+                    else f"lesson_practice:{lesson.id}:{payload.session_id or int(now.timestamp())}"
+                ),
+                now_utc=now,
+            )
+            streak_update_out = _serialize_streak_update(s_out)
+            new_achievements = _merge_achievements(new_achievements, s_out.new_achievements)
+
+        q_out = record_quest_progress_in_session(
+            db,
+            sess,
+            user_id=user.id,
+            event=QuestActivityEvent(
+                activity_type="lesson",
+                activity_ref=f"lesson:{lesson.id}:{payload.session_id or 'static'}",
+                passed=True,
+                first_completion=first_comp,
+                is_milestone=lesson.is_milestone,
+                lesson_id=lesson.id,
+                total_questions=1,
+                correct_count=1,
+                question_results=lesson_q_results,
+                xp_earned=outcome.xp_earned,
+                xp_source="lesson" if outcome.xp_earned > 0 else "",
+                xp_transaction_id=outcome.transaction_id,
+            ),
+            now_utc=now,
+            tx_id_holders=quest_tx_id_holders,
+        )
+        final_user = q_out.user
+        quests_updated_out = _serialize_quest_deltas(q_out.deltas)
+        quest_xp_awarded = q_out.total_quest_xp_awarded
+        new_achievements = _merge_achievements(new_achievements, q_out.new_achievements)
+
         feedback_msg = mascot_feedback
         if outcome.already_completed:
             feedback_msg = (
@@ -2343,7 +2758,7 @@ def submit_lesson(
             correct=True,
             xp_earned=outcome.xp_earned,
             raw_xp=outcome.raw_xp,
-            total_xp=outcome.user.xp,
+            total_xp=final_user.xp,
             already_completed=outcome.already_completed,
             reward_kind=outcome.reward_kind,
             xp_cap_notice=outcome.xp_cap_notice,
@@ -2351,14 +2766,17 @@ def submit_lesson(
             explanation=explanation,
             stdout=stdout,
             error=error,
-            leveled_up=outcome.leveled_up,
-            new_level=outcome.new_level,
-            evolved=outcome.evolved,
-            evolution_stage=outcome.evolution_stage,
-            mascot_stage=outcome.mascot_stage,
+            leveled_up=outcome.leveled_up or q_out.leveled_up,
+            new_level=q_out.new_level,
+            evolved=outcome.evolved or q_out.evolved,
+            evolution_stage=q_out.evolution_stage,
+            mascot_stage=q_out.mascot_stage,
             unlocked_next_module=outcome.unlocked_next_module,
-            new_achievements=outcome.new_achievements,
-            user=_build_user_out(db, outcome.user, session=sess),
+            new_achievements=new_achievements,
+            streak_update=streak_update_out,
+            quests_updated=quests_updated_out,
+            quest_xp_awarded=quest_xp_awarded,
+            user=_build_user_out(db, final_user, session=sess, now_utc=now),
         )
         if idem_key:
             save_idempotency_response_in_session(
@@ -2382,6 +2800,7 @@ def submit_lesson(
             request_hash=req_hash,
             response_validator=LessonSubmitResponse.model_validate,
             tx_id_holder=tx_id_holder,
+            quest_tx_id_holders=quest_tx_id_holders,
         )
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -2430,6 +2849,12 @@ def get_leaderboard(
         users_map = {
             int(u["id"]): u for u in db["users"].find({"id": {"$in": user_ids}})
         }
+        logs_by_uid: dict[int, list[dict[str, Any]]] = {}
+        if user_ids:
+            for log_row in db["daily_activity_log"].find(
+                {"user_id": {"$in": user_ids}}, {"_id": 0}
+            ):
+                logs_by_uid.setdefault(int(log_row["user_id"]), []).append(log_row)
 
         rank_num = 0
         for row in agg_rows:
@@ -2439,6 +2864,9 @@ def get_leaderboard(
                 continue
             rank_num += 1
             lvl = compute_level_info(int(u.get("xp", 0)))
+            eff_streak = evaluate_streak_status(
+                UserDoc.model_validate(u), logs_by_uid.get(uid, [])
+            ).current_streak
             is_me = user is not None and uid == user.id
             if is_me:
                 current_rank = rank_num
@@ -2451,7 +2879,7 @@ def get_leaderboard(
                     character_level=lvl["character_level"],
                     evolution_stage=lvl["evolution_stage"],
                     xp=int(row["weekly_xp"]),
-                    streak=int(u.get("streak", 1)),
+                    streak=eff_streak,
                     avatar_color=u.get("avatar_color", "#FF9600"),
                     is_current_user=is_me,
                 )
@@ -2506,16 +2934,27 @@ def get_leaderboard(
                 current_rank = (int(ahead_rows[0]["ahead"]) if ahead_rows else 0) + 1
     else:
         # Directly backed by compound index `idx_users_xp_leaderboard` (xp DESC, last_xp_at ASC, id ASC)
-        cursor = (
+        top_users = list(
             db["users"]
             .find({})
             .sort([("xp", DESCENDING), ("last_xp_at", ASCENDING), ("id", ASCENDING)])
             .limit(30)
         )
-        for idx, u in enumerate(cursor, start=1):
+        top_uids = [int(u["id"]) for u in top_users]
+        logs_by_uid: dict[int, list[dict[str, Any]]] = {}
+        if top_uids:
+            for log_row in db["daily_activity_log"].find(
+                {"user_id": {"$in": top_uids}}, {"_id": 0}
+            ):
+                logs_by_uid.setdefault(int(log_row["user_id"]), []).append(log_row)
+
+        for idx, u in enumerate(top_users, start=1):
             uid = int(u["id"])
             xp_val = int(u.get("xp", 0))
             lvl = compute_level_info(xp_val)
+            eff_streak = evaluate_streak_status(
+                UserDoc.model_validate(u), logs_by_uid.get(uid, [])
+            ).current_streak
             is_me = user is not None and uid == user.id
             if is_me:
                 current_rank = idx
@@ -2528,7 +2967,7 @@ def get_leaderboard(
                     character_level=lvl["character_level"],
                     evolution_stage=lvl["evolution_stage"],
                     xp=xp_val,
-                    streak=int(u.get("streak", 1)),
+                    streak=eff_streak,
                     avatar_color=u.get("avatar_color", "#FF9600"),
                     is_current_user=is_me,
                 )
@@ -2822,6 +3261,7 @@ def submit_event_entry(
     # Grade event questions outside transaction so sandbox runs never hold DB locks
     correct_count = 0
     score = 0
+    event_q_results: list[dict[str, Any]] = []
     if not timed_out:
         for q in session.questions:
             if q.id not in payload.answers or payload.answers[q.id] is None:
@@ -2835,7 +3275,15 @@ def submit_event_entry(
                 text_answer=txt_ans,
                 code=code_ans,
             )
-            if graded["correct"]:
+            is_ok = bool(graded["correct"])
+            event_q_results.append(
+                {
+                    "question_type": q.question_type,
+                    "question_hash": ensure_question_hash(q, scope_prefix=f"event:{ev.id}"),
+                    "correct": is_ok,
+                }
+            )
+            if is_ok:
                 correct_count += 1
                 score += q.points
 
@@ -2843,6 +3291,7 @@ def submit_event_entry(
     accuracy = correct_count / max(1, total_questions)
     clamped_time = min(ev.time_limit_seconds, max(server_elapsed, payload.time_taken_seconds))
     tx_id_holder: list[int] = []
+    quest_tx_id_holders: dict[str, list[int]] = {}
 
     def _event_submit_tx(sess: ClientSession) -> EventSubmitResponse:
         if idem_key:
@@ -2982,11 +3431,57 @@ def submit_event_entry(
 
         ach_c = grant_achievement_in_session(db, sess, current_user.id, "arena_challenger")
         if ach_c:
-            new_achievements.append(ach_c)
+            new_achievements = _merge_achievements(new_achievements, [ach_c])
         if not timed_out and accuracy >= 0.8:
             ach_champ = grant_achievement_in_session(db, sess, current_user.id, "arena_champion")
             if ach_champ:
-                new_achievements.append(ach_champ)
+                new_achievements = _merge_achievements(new_achievements, [ach_champ])
+
+        streak_update_out: StreakUpdateOut | None = None
+        quests_updated_out: list[QuestProgressDeltaOut] = []
+        quest_xp_awarded = 0
+
+        if not timed_out and correct_count > 0:
+            if is_qualifying_activity(
+                "event",
+                passed=True,
+                total_questions=total_questions,
+                correct_count=correct_count,
+                timed_out=False,
+            ):
+                s_out = record_qualifying_activity_in_session(
+                    db,
+                    sess,
+                    user_id=current_user.id,
+                    activity_type="event",
+                    activity_ref=f"event:{ev.id}:{session.id}",
+                    now_utc=now,
+                )
+                streak_update_out = _serialize_streak_update(s_out)
+                new_achievements = _merge_achievements(new_achievements, s_out.new_achievements)
+
+            q_out = record_quest_progress_in_session(
+                db,
+                sess,
+                user_id=current_user.id,
+                event=QuestActivityEvent(
+                    activity_type="event",
+                    activity_ref=f"event:{ev.id}:{session.id}",
+                    passed=(accuracy >= 0.5),
+                    total_questions=total_questions,
+                    correct_count=correct_count,
+                    timed_out=False,
+                    question_results=tuple(event_q_results),
+                    xp_earned=xp_awarded,
+                    xp_source="event" if xp_awarded > 0 else "",
+                    xp_transaction_id=xp_tx_id,
+                ),
+                now_utc=now,
+                tx_id_holders=quest_tx_id_holders,
+            )
+            quests_updated_out = _serialize_quest_deltas(q_out.deltas)
+            quest_xp_awarded = q_out.total_quest_xp_awarded
+            new_achievements = _merge_achievements(new_achievements, q_out.new_achievements)
 
         rankings = _event_leaderboard(db, ev.id, session=sess)
         _, exact_rank = _user_event_standing(db, ev.id, current_user.id, session=sess)
@@ -3016,9 +3511,12 @@ def submit_event_entry(
             unlocked_cosmetic=unlocked_cosmetic,
             rank=my_rank,
             mascot_feedback=feedback,
-            user=_build_user_out(db, updated_user, session=sess),
+            user=_build_user_out(db, updated_user, session=sess, now_utc=now),
             leaderboard=rankings,
             new_achievements=new_achievements,
+            streak_update=streak_update_out,
+            quests_updated=quests_updated_out,
+            quest_xp_awarded=quest_xp_awarded,
         )
         if idem_key:
             save_idempotency_response_in_session(
@@ -3042,6 +3540,7 @@ def submit_event_entry(
             request_hash=req_hash,
             response_validator=EventSubmitResponse.model_validate,
             tx_id_holder=tx_id_holder,
+            quest_tx_id_holders=quest_tx_id_holders,
         )
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc

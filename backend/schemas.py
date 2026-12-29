@@ -58,6 +58,14 @@ class UserOut(BaseModel):
     username: str
     xp: int
     streak: int
+    longest_streak: int = 0
+    streak_status: str = "not_started"
+    streak_freezes: int = 1
+    max_streak_freezes: int = 2
+    auto_freeze_enabled: bool = True
+    timezone: str = "UTC"
+    timezone_manually_set: bool = False
+    qualified_today: bool = False
     avatar_color: str
     character_class: str | None = None
     skill_self_rating: str | None = None
@@ -75,6 +83,114 @@ class UserOut(BaseModel):
     equipped_cosmetics: list[str] = []
     achievements: list[str] = []
     is_admin: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Phase 2D: Daily Streak & Daily Quest Schemas
+# ---------------------------------------------------------------------------
+
+
+class RecentDayStatusOut(BaseModel):
+    date: str
+    weekday: str
+    state: str  # completed | frozen | freeze_pending | today_pending | missed
+
+
+class StreakSummaryOut(BaseModel):
+    current_streak: int
+    longest_streak: int
+    status: str  # completed_today | active_pending_today | freeze_protected | expired | not_started
+    at_risk: bool
+    qualified_today: bool
+    last_qualifying_date: str | None = None
+    timezone: str = "UTC"
+    timezone_manually_set: bool = False
+    timezone_can_change_at: datetime | None = None
+    streak_freezes: int = 1
+    max_streak_freezes: int = 2
+    auto_freeze_enabled: bool = True
+    freezes_needed_to_save: int = 0
+    pending_freeze_date: str | None = None
+    pending_freeze_timezone: str | None = None
+    next_freeze_refill_at_streak: int = 7
+    recent_days: list[RecentDayStatusOut] = []
+
+
+class StreakUpdateOut(BaseModel):
+    qualified_today: bool
+    current_streak: int
+    longest_streak: int
+    previous_streak: int
+    streak_incremented: bool
+    streak_reset: bool
+    freeze_used: bool
+    freeze_protected_date: str | None = None
+    freeze_protected_timezone: str | None = None
+    freeze_refilled: bool
+    streak_freezes: int
+    max_streak_freezes: int
+
+
+class TimezonePreferencesRequest(BaseModel):
+    timezone: str | None = None
+    auto_detected: bool = False
+    auto_freeze_enabled: bool | None = None
+
+
+class TimezonePreferencesResponse(BaseModel):
+    streak_summary: StreakSummaryOut
+    user: UserOut
+
+
+class DailyQuestOut(BaseModel):
+    quest_id: str
+    local_date: str
+    timezone: str
+    slot: int
+    template_id: str
+    category: str
+    difficulty: str
+    title: str
+    description: str
+    target: int
+    progress: int
+    xp_reward: int
+    xp_awarded: int = 0
+    xp_cap_notice: str = ""
+    status: str  # active | completed | expired
+    assigned_at: datetime
+    completed_at: datetime | None = None
+    expires_at: datetime
+    xp_transaction_id: int | None = None
+
+
+class DailyQuestsOut(BaseModel):
+    local_date: str
+    timezone: str
+    resets_at: datetime
+    seconds_until_reset: int
+    completed_count: int
+    total_count: int
+    total_raw_xp_possible: int
+    total_xp_awarded: int
+    quests: list[DailyQuestOut] = []
+    recent_expired: list[DailyQuestOut] = []
+
+
+class QuestProgressDeltaOut(BaseModel):
+    quest_id: str
+    slot: int
+    template_id: str
+    difficulty: str
+    title: str
+    progress_before: int
+    progress_after: int
+    target: int
+    just_completed: bool
+    raw_xp_reward: int
+    xp_awarded: int = 0
+    xp_cap_notice: str | None = None
+    xp_transaction_id: int | None = None
 
 
 class TokenResponse(BaseModel):
@@ -297,6 +413,9 @@ class DynamicQuizSubmitResponse(BaseModel):
     mascot_stage: int | None = None
     unlocked_next_module: int | None = None
     new_achievements: list[AchievementOut] = []
+    streak_update: StreakUpdateOut | None = None
+    quests_updated: list[QuestProgressDeltaOut] = []
+    quest_xp_awarded: int = 0
     user: UserOut | None = None
 
 
@@ -329,6 +448,9 @@ class LessonSubmitResponse(BaseModel):
     mascot_stage: int | None = None
     unlocked_next_module: int | None = None
     new_achievements: list[AchievementOut] = []
+    streak_update: StreakUpdateOut | None = None
+    quests_updated: list[QuestProgressDeltaOut] = []
+    quest_xp_awarded: int = 0
     user: UserOut | None = None
 
 
@@ -393,6 +515,9 @@ class AssessmentSubmitResponse(BaseModel):
     mascot_message: str
     user: UserOut
     new_achievements: list[AchievementOut] = []
+    streak_update: StreakUpdateOut | None = None
+    quests_updated: list[QuestProgressDeltaOut] = []
+    quest_xp_awarded: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +571,8 @@ class DashboardOut(BaseModel):
     recent_xp: list[XPTransactionOut] = []
     achievements: list[AchievementOut] = []
     rank_all_time: int | None = None
+    streak_summary: StreakSummaryOut | None = None
+    daily_quests: DailyQuestsOut | None = None
 
 
 class ProgressionOut(BaseModel):
@@ -560,6 +687,9 @@ class EventSubmitResponse(BaseModel):
     user: UserOut
     leaderboard: list[EventRankingOut]
     new_achievements: list[AchievementOut] = []
+    streak_update: StreakUpdateOut | None = None
+    quests_updated: list[QuestProgressDeltaOut] = []
+    quest_xp_awarded: int = 0
 
 
 # ---------------------------------------------------------------------------

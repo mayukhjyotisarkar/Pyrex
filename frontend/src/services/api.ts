@@ -7,6 +7,7 @@ import type {
   CommunityPost,
   CurriculumResponse,
   CurriculumSourceInfo,
+  DailyQuestsResponse,
   DashboardResponse,
   DynamicAnswerPayload,
   DynamicQuizStartResponse,
@@ -19,6 +20,8 @@ import type {
   ModuleItem,
   ModuleStudyMaterial,
   ProgressionResponse,
+  StreakSummary,
+  TimezonePreferencesResponse,
   User,
   XPLedgerSummary,
 } from '../types/pyrex';
@@ -164,9 +167,30 @@ export function submitAssessment(
   });
 }
 
-// Dashboard & Progression
+// Dashboard, Progression, Streaks & Daily Quests
 export function fetchDashboard(): Promise<DashboardResponse> {
   return request<DashboardResponse>('/api/dashboard');
+}
+
+export function fetchStreakSummary(): Promise<StreakSummary> {
+  return request<StreakSummary>('/api/streak');
+}
+
+export function updateStreakPreferences(payload: {
+  timezone?: string;
+  auto_detected?: boolean;
+  auto_freeze_enabled?: boolean;
+}): Promise<TimezonePreferencesResponse> {
+  return request<TimezonePreferencesResponse>('/api/profile/timezone', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchDailyQuests(includeRecentExpired = true): Promise<DailyQuestsResponse> {
+  return request<DailyQuestsResponse>(
+    `/api/quests/daily?include_recent_expired=${includeRecentExpired ? 'true' : 'false'}`
+  );
 }
 
 export function fetchProgression(): Promise<ProgressionResponse> {

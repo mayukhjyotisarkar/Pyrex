@@ -130,6 +130,37 @@ def ensure_indexes(db: Database[dict[str, Any]]) -> None:
         expireAfterSeconds=7 * 24 * 3600,
         name="ttl_idempotency_records_7d",
     )
+
+    # Phase 2: Real Daily Streaks & Daily Quests (no TTL on user_daily_quests — preserve full history)
+    db["daily_activity_log"].create_index(
+        [("user_id", ASCENDING), ("local_date", ASCENDING)],
+        unique=True,
+        name="uq_daily_activity_user_date",
+    )
+    db["daily_activity_log"].create_index(
+        [("user_id", ASCENDING), ("local_date", DESCENDING)],
+        name="idx_daily_activity_user_date_desc",
+    )
+
+    db["user_daily_quests"].create_index(
+        [("quest_id", ASCENDING)],
+        unique=True,
+        name="uq_daily_quests_id",
+    )
+    db["user_daily_quests"].create_index(
+        [("user_id", ASCENDING), ("local_date", ASCENDING), ("slot", ASCENDING)],
+        unique=True,
+        name="uq_daily_quests_user_date_slot",
+    )
+    db["user_daily_quests"].create_index(
+        [("user_id", ASCENDING), ("local_date", DESCENDING)],
+        name="idx_daily_quests_user_date",
+    )
+    db["user_daily_quests"].create_index(
+        [("user_id", ASCENDING), ("status", ASCENDING), ("expires_at", ASCENDING)],
+        name="idx_daily_quests_user_status_exp",
+    )
+
     # Pre-create counters collection so atomic sequence operations never race collection catalog locks
     db["counters"].update_one({"_id": "__init__"}, {"$setOnInsert": {"seq": 0}}, upsert=True)
 

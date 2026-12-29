@@ -1,4 +1,4 @@
-import { Flame, LogOut, Menu, Moon, Sun, X } from 'lucide-react';
+import { Flame, LogOut, Menu, Moon, Snowflake, Sun, X } from 'lucide-react';
 import { useState } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/useAuth';
@@ -6,6 +6,7 @@ import { useTheme } from '../context/useTheme';
 import { CharacterArt } from './CharacterArt';
 import { RetroCoinAnimation } from './LottieWidgets';
 import { RiveMascot } from './RiveMascot';
+import { StreakStatusDialog } from './StreakStatusDialog';
 
 const NAV_ITEMS = [
   { to: '/dashboard', label: 'Quest' },
@@ -21,6 +22,7 @@ export function Navbar() {
   const { isLight, toggleTheme } = useTheme();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [streakDialogOpen, setStreakDialogOpen] = useState(false);
 
   const navLinkClass = ({ isActive }: { isActive: boolean }) =>
     `relative px-3 py-2 rounded-xl text-xs font-extrabold uppercase tracking-wider transition-colors ${
@@ -75,13 +77,27 @@ export function Navbar() {
           </button>
           {isAuthenticated && user ? (
             <div className="flex items-center gap-2">
-              <div
-                title="Daily Streak"
-                className="hidden items-center gap-1 rounded-xl border-2 border-[#37464F] bg-[#131F24] px-2.5 py-1.5 text-xs font-extrabold text-[#FF9600] sm:flex"
+              <button
+                type="button"
+                onClick={() => setStreakDialogOpen(true)}
+                data-testid="navbar-streak-button"
+                title="Open Daily Streak & Freeze Vault"
+                aria-label={`Daily streak: ${user.streak} days. Open streak details`}
+                className={`flex items-center gap-1 rounded-xl border-2 px-2.5 py-1.5 text-xs font-extrabold tabular-nums transition-colors ${
+                  user.streak_status === 'freeze_protected'
+                    ? 'border-[#1CB0F6]/70 bg-[#151E28] text-sky-200 hover:border-[#1CB0F6]'
+                    : user.qualified_today
+                      ? 'border-[#58CC02]/60 bg-[#142913] text-[#89E219] hover:border-[#58CC02]'
+                      : 'border-[#37464F] bg-[#131F24] text-[#FF9600] hover:border-[#FF9600]'
+                }`}
               >
-                <Flame className="h-4 w-4 fill-[#FF9600] text-[#FF9600]" />
+                {user.streak_status === 'freeze_protected' ? (
+                  <Snowflake className="h-4 w-4 text-[#1CB0F6]" />
+                ) : (
+                  <Flame className="h-4 w-4 fill-current" />
+                )}
                 <span>{user.streak}</span>
-              </div>
+              </button>
 
               <Link
                 to="/evolution"
@@ -162,6 +178,13 @@ export function Navbar() {
             ))}
           </div>
         </nav>
+      )}
+
+      {isAuthenticated && user && (
+        <StreakStatusDialog
+          open={streakDialogOpen}
+          onClose={() => setStreakDialogOpen(false)}
+        />
       )}
     </header>
   );

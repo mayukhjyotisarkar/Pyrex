@@ -333,7 +333,8 @@ def test_first_completion_retry_repeat_and_http_idempotency(client: TestClient):
     assert ok_data["xp_earned"] == 25
     assert ok_data["already_completed"] is False
     assert ok_data["reward_kind"] == "first_completion"
-    assert ok_data["user"]["xp"] == 75
+    expected_xp_l1 = 75 + ok_data.get("quest_xp_awarded", 0)
+    assert ok_data["user"]["xp"] == expected_xp_l1
     assert 1 in ok_data["user"]["completed_lesson_ids"]
 
     # 3. Retrying the EXACT same HTTP request with the SAME Idempotency-Key returns 200 with no extra XP
@@ -350,8 +351,8 @@ def test_first_completion_retry_repeat_and_http_idempotency(client: TestClient):
     )
     assert retry_idem.status_code == 200
     assert retry_idem.json()["xp_earned"] == 25
-    assert retry_idem.json()["total_xp"] == 75
-    assert db["users"].find_one({"id": uid})["xp"] == 75
+    assert retry_idem.json()["total_xp"] == expected_xp_l1
+    assert db["users"].find_one({"id": uid})["xp"] == expected_xp_l1
 
     # 4. Replaying the same session WITHOUT matching Idempotency-Key returns 409 Conflict
     replay_no_key = client.post(
@@ -459,7 +460,8 @@ def test_concurrency_direct_ledger_and_parallel_http_submissions(client: TestCli
     assert all(r.status_code == 200 for r in lesson_resps)
     xp_awarded_lesson = sorted(r.json()["xp_earned"] for r in lesson_resps)
     assert xp_awarded_lesson == [0, lesson2_xp]
-    expected_xp_after_l2 = 90 + lesson2_xp
+    quest_xp_l2 = sum(r.json().get("quest_xp_awarded", 0) for r in lesson_resps)
+    expected_xp_after_l2 = 90 + lesson2_xp + quest_xp_l2
     assert db["users"].find_one({"id": uid})["xp"] == expected_xp_after_l2  # NEVER 2x lesson2_xp!
 
     # 3. 5 concurrent HTTP retries with identical Idempotency-Key on a chapter quiz
@@ -483,8 +485,10 @@ def test_concurrency_direct_ledger_and_parallel_http_submissions(client: TestCli
 
     assert all(r.status_code == 200 for r in quiz_resps)
     assert len({r.json()["xp_earned"] for r in quiz_resps}) == 1
+    assert len({r.json().get("quest_xp_awarded", 0) for r in quiz_resps}) == 1
+    quiz_quest_xp = quiz_resps[0].json().get("quest_xp_awarded", 0)
     assert db["xp_transactions"].count_documents({"idempotency_key": f"quiz_session:{uid}:{cq['session_id']}"}) == 1
-    assert db["users"].find_one({"id": uid})["xp"] == expected_xp_after_l2 + 30
+    assert db["users"].find_one({"id": uid})["xp"] == expected_xp_after_l2 + 30 + quiz_quest_xp
     assert verify_ledger_integrity(db)["ok"] is True
 
 

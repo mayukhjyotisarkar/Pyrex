@@ -535,6 +535,38 @@ async function main() {
             mascot_stage: authUser.mascot_stage,
             unlocked_next_module: null,
             new_achievements: [],
+            streak_update: {
+              qualified_today: true,
+              current_streak: 2,
+              longest_streak: 2,
+              previous_streak: 1,
+              streak_incremented: true,
+              streak_reset: false,
+              freeze_used: false,
+              freeze_protected_date: null,
+              freeze_protected_timezone: null,
+              freeze_refilled: false,
+              streak_freezes: 1,
+              max_streak_freezes: 2,
+            },
+            quests_updated: [
+              {
+                quest_id: `dq:${authUser.id}:2026-12-29:1`,
+                slot: 1,
+                template_id: 'practice_review_1',
+                difficulty: 'easy',
+                title: 'Revise 1 Completed Lesson',
+                progress_before: 0,
+                progress_after: 1,
+                target: 1,
+                just_completed: true,
+                raw_xp_reward: 25,
+                xp_awarded: 13,
+                xp_cap_notice: 'Daily soft cap active.',
+                xp_transaction_id: 9991,
+              },
+            ],
+            quest_xp_awarded: 13,
             user: authUser,
           }),
         });
@@ -564,10 +596,18 @@ async function main() {
         .filter({ hasText: /600 weekly XP/i })
         .first()
         .isVisible();
+      const rewardPillsVisible = await authPage
+        .locator('[data-testid="activity-reward-pills"]')
+        .filter({ hasText: /2-Day Streak!/i })
+        .filter({ hasText: /Quest Done: Revise 1 Completed Lesson/i })
+        .first()
+        .isVisible();
       if (theme === 'light') {
-        phase1Checks.lessonPracticeReplayAndCapNoticeLight = replayVisible && lessonNoticeVisible;
+        phase1Checks.lessonPracticeReplayAndCapNoticeLight =
+          replayVisible && lessonNoticeVisible && rewardPillsVisible;
       } else {
-        phase1Checks.lessonPracticeReplayAndCapNoticeDark = replayVisible && lessonNoticeVisible;
+        phase1Checks.lessonPracticeReplayAndCapNoticeDark =
+          replayVisible && lessonNoticeVisible && rewardPillsVisible;
       }
       allReports.push(await runDomDivAudit(authPage, `lesson-replay-cap-${theme}`, theme));
       await authPage.unroute('**/api/lessons/submit');
@@ -610,6 +650,38 @@ async function main() {
             mascot_stage: authUser.mascot_stage,
             unlocked_next_module: null,
             new_achievements: [],
+            streak_update: {
+              qualified_today: true,
+              current_streak: 2,
+              longest_streak: 2,
+              previous_streak: 1,
+              streak_incremented: true,
+              streak_reset: false,
+              freeze_used: false,
+              freeze_protected_date: null,
+              freeze_protected_timezone: null,
+              freeze_refilled: false,
+              streak_freezes: 1,
+              max_streak_freezes: 2,
+            },
+            quests_updated: [
+              {
+                quest_id: `dq:${authUser.id}:2026-12-29:1`,
+                slot: 1,
+                template_id: 'practice_review_1',
+                difficulty: 'easy',
+                title: 'Revise 1 Completed Lesson',
+                progress_before: 0,
+                progress_after: 1,
+                target: 1,
+                just_completed: true,
+                raw_xp_reward: 25,
+                xp_awarded: 13,
+                xp_cap_notice: 'Daily soft cap active.',
+                xp_transaction_id: 9991,
+              },
+            ],
+            quest_xp_awarded: 13,
             user: authUser,
           }),
         });
@@ -617,6 +689,80 @@ async function main() {
 
       await authPage.goto(`${BASE_URL}/dashboard`, { waitUntil: 'networkidle', timeout: 25000 });
       await authPage.waitForTimeout(700);
+
+      // (D) Phase 2D: DailyQuestsPanel (3 slots + collapsible toggle) & StreakStatusDialog (calendar, freezes, switch, timezone)
+      const questsPanel = authPage.locator('[data-testid="daily-quests-panel"]');
+      await questsPanel.waitFor({ state: 'visible', timeout: 15000 });
+      const slot1Ok = await authPage.locator('[data-testid="daily-quest-slot-1"]').isVisible();
+      const slot2Ok = await authPage.locator('[data-testid="daily-quest-slot-2"]').isVisible();
+      const slot3Ok = await authPage.locator('[data-testid="daily-quest-slot-3"]').isVisible();
+      // Test collapse & expand
+      await questsPanel.getByRole('button', { name: /Hide/i }).click();
+      const collapsedOk = !(await authPage.locator('[data-testid="daily-quest-slot-1"]').isVisible());
+      await questsPanel.getByRole('button', { name: /Show Quests/i }).click();
+      await authPage.locator('[data-testid="daily-quest-slot-1"]').waitFor({ state: 'visible', timeout: 5000 });
+
+      allReports.push(await runDomDivAudit(authPage, `dashboard-quests-${theme}`, theme));
+      if (SCREENSHOT_DIR) {
+        await authPage.screenshot({
+          path: path.join(SCREENSHOT_DIR, `phase2d-dashboard-${theme}.png`),
+          fullPage: false,
+        });
+      }
+
+      // Open StreakStatusDialog via RoadmapHeader streak pill
+      await authPage.locator('[data-testid="roadmap-streak-button"]').click();
+      const streakDlg = authPage.locator('dialog[open][data-testid="streak-status-dialog"]');
+      await streakDlg.waitFor({ state: 'visible', timeout: 10000 });
+      await streakDlg.getByText('7-Day Activity Calendar').waitFor({ state: 'visible', timeout: 10000 });
+
+      // Toggle Auto-Freeze switch and verify persisted status message
+      const freezeSwitch = streakDlg.locator('input[type="checkbox"][role="switch"]');
+      const initialChecked = await freezeSwitch.isChecked();
+      await freezeSwitch.click();
+      await streakDlg
+        .locator('[role="status"]')
+        .filter({ hasText: /Automatic streak freeze protection/i })
+        .first()
+        .waitFor({ state: 'visible', timeout: 10000 });
+      const toggledChecked = await freezeSwitch.isChecked();
+      // Restore original toggle state
+      await freezeSwitch.click();
+      await authPage.waitForTimeout(300);
+
+      allReports.push(await runDomDivAudit(authPage, `streak-dialog-${theme}`, theme));
+      if (SCREENSHOT_DIR) {
+        await authPage.screenshot({
+          path: path.join(SCREENSHOT_DIR, `phase2d-streak-dialog-${theme}.png`),
+          fullPage: false,
+        });
+      }
+      await streakDlg.getByRole('button', { name: /Close streak dialog/i }).click();
+      await authPage.waitForTimeout(250);
+
+      if (theme === 'light') {
+        phase1Checks.phase2DailyQuestsAndStreakDialogLight =
+          slot1Ok && slot2Ok && slot3Ok && collapsedOk && toggledChecked !== initialChecked;
+      } else {
+        phase1Checks.phase2DailyQuestsAndStreakDialogDark =
+          slot1Ok && slot2Ok && slot3Ok && collapsedOk && toggledChecked !== initialChecked;
+      }
+
+      // (E) Mobile 390x844 authenticated /dashboard overflow & contrast audit (DailyQuestsPanel + Streak button)
+      if (theme === 'light') {
+        await authPage.setViewportSize({ width: 390, height: 844 });
+        await authPage.waitForTimeout(400);
+        allReports.push(await runDomDivAudit(authPage, 'dashboard-quests-mobile-light', 'light'));
+        if (SCREENSHOT_DIR) {
+          await authPage.screenshot({
+            path: path.join(SCREENSHOT_DIR, 'phase2d-dashboard-mobile-light.png'),
+            fullPage: false,
+          });
+        }
+        await authPage.setViewportSize({ width: 1440, height: 900 });
+        await authPage.waitForTimeout(300);
+      }
+
       const quizModalBtn = authPage.getByRole('button', { name: /Chapter Quiz|Dynamic Quiz/i }).first();
       if (await quizModalBtn.isVisible()) {
         await quizModalBtn.click();

@@ -14,6 +14,7 @@ import {
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { formatQuestionTypeLabel } from '../utils/questionLabels';
+import { ActivityRewardPills } from '../components/ActivityRewardPills';
 import { PixelHourglassLoader, RetroCoinAnimation } from '../components/LottieWidgets';
 import { MascotGuideCard } from '../components/MascotStages';
 import { FloatingCloudPair } from '../components/PixelCloudDecor';
@@ -504,6 +505,11 @@ export function EventsPage() {
                         {submitResult.xp_cap_notice}
                       </p>
                     )}
+                    <ActivityRewardPills
+                      streakUpdate={submitResult.streak_update}
+                      questsUpdated={submitResult.quests_updated}
+                      className="mt-3 justify-center"
+                    />
                   </div>
 
                   <MascotGuideCard stage={submitResult.user.mascot_stage} title="Pip — Arena Judge">

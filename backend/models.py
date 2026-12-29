@@ -17,7 +17,17 @@ class UserDoc(BaseModel):
     xp: int = 0
     xp_version: int = 0
     last_xp_at: datetime | None = None
-    streak: int = 1
+    streak: int = 0
+    longest_streak: int = 0
+    last_qualifying_date: str | None = None  # YYYY-MM-DD in user's IANA timezone
+    timezone: str = "UTC"
+    timezone_updated_at: datetime | None = None
+    timezone_manually_set: bool = False
+    streak_freezes: int = 1
+    max_streak_freezes: int = 2
+    auto_freeze_enabled: bool = True
+    last_freeze_used_date: str | None = None  # YYYY-MM-DD in user's IANA timezone
+    last_freeze_refill_streak: int = 0
     avatar_color: str = "#FF9600"
     character_class: str | None = None  # mage | swordmaster | beast_tamer | healer | wanderer
     skill_self_rating: str | None = None  # new | skilled | master
@@ -354,6 +364,52 @@ class UserAchievementDoc(BaseModel):
     description: str
     icon: str
     unlocked_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class DailyActivityDoc(BaseModel):
+    """Server-authoritative daily qualifying learning or freeze record in `daily_activity_log`."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    user_id: int
+    local_date: str  # YYYY-MM-DD in user's IANA timezone
+    timezone: str = "UTC"
+    qualified: bool = True
+    freeze_applied: bool = False
+    qualifying_actions_count: int = 0
+    activity_types: list[str] = Field(default_factory=list)
+    activity_refs: list[str] = Field(default_factory=list)
+    streak_after_day: int = 0
+    first_activity_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_activity_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class UserDailyQuestDoc(BaseModel):
+    """Per-user daily quest assignment, progress, and automatic XP reward record in `user_daily_quests`."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    quest_id: str  # deterministic: dq:{user_id}:{local_date}:{slot}
+    user_id: int
+    local_date: str  # YYYY-MM-DD in user's IANA timezone at assignment time
+    timezone: str = "UTC"
+    slot: int = Field(ge=1, le=3)  # 1 (easy) | 2 (medium) | 3 (hard)
+    template_id: str
+    category: str  # lesson | code | debug | trace | xp | milestone | quiz | practice | event
+    difficulty: str = "easy"  # easy | medium | hard
+    title: str
+    description: str
+    target: int = Field(ge=1)
+    progress: int = Field(default=0, ge=0)
+    counted_refs: list[str] = Field(default_factory=list)
+    xp_reward: int = Field(ge=1)  # 25 | 40 | 60 (max 125 raw XP/local day across 3 slots)
+    xp_awarded: int = Field(default=0, ge=0)
+    xp_cap_notice: str = ""
+    status: str = "active"  # active | completed | expired
+    assigned_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    completed_at: datetime | None = None
+    expires_at: datetime
+    xp_transaction_id: int | None = None
 
 
 class CommunityPostDoc(BaseModel):

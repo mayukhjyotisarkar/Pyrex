@@ -309,6 +309,36 @@ ACHIEVEMENTS_CATALOG: dict[str, dict[str, str]] = {
         "description": "Shared your first post in the Pyrex Community Guild.",
         "icon": "message",
     },
+    "streak_3": {
+        "id": "streak_3",
+        "title": "Flame Keeper",
+        "description": "Maintained a 3-day qualifying Python learning streak.",
+        "icon": "flame",
+    },
+    "streak_7": {
+        "id": "streak_7",
+        "title": "Weeklong Warrior",
+        "description": "Maintained a 7-day qualifying Python learning streak.",
+        "icon": "flame",
+    },
+    "streak_30": {
+        "id": "streak_30",
+        "title": "Eternal Ember",
+        "description": "Maintained a 30-day qualifying Python learning streak.",
+        "icon": "crown",
+    },
+    "daily_quest_first": {
+        "id": "daily_quest_first",
+        "title": "Bounty Hunter",
+        "description": "Completed your first Daily Quest.",
+        "icon": "compass",
+    },
+    "daily_sweep": {
+        "id": "daily_sweep",
+        "title": "Tri-Quest Champion",
+        "description": "Completed all 3 Daily Quests in a single day.",
+        "icon": "trophy",
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -392,11 +422,13 @@ def evaluate_dynamic_assessment(
     via `question_generator.grade_dynamic_question`.
     """
     from question_generator import grade_dynamic_question
+    from quest_service import ensure_question_hash
 
     answered_count = 0
     total_correct = 0
     tier_correct = {"easy": 0, "medium": 0, "hard": 0}
     tier_total = {"easy": 0, "medium": 0, "hard": 0}
+    question_results: list[dict[str, Any]] = []
 
     for q in questions:
         diff = q.difficulty if q.difficulty in tier_total else "medium"
@@ -442,7 +474,16 @@ def evaluate_dynamic_assessment(
             text_answer=text_ans,
             code=code_ans,
         )
-        if graded["correct"]:
+        is_correct = bool(graded["correct"])
+        question_results.append(
+            {
+                "question_id": q.id,
+                "question_type": q.question_type,
+                "question_hash": ensure_question_hash(q, scope_prefix="assessment"),
+                "correct": is_correct,
+            }
+        )
+        if is_correct:
             total_correct += 1
             tier_correct[diff] += 1
 
@@ -474,4 +515,5 @@ def evaluate_dynamic_assessment(
         "recommended_level": recommended_level,
         "proficiency_label": proficiency_label,
         "accuracy_pct": int(round(accuracy * 100)),
+        "question_results": question_results,
     }

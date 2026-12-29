@@ -402,7 +402,9 @@ def test_dynamic_quizzes_sandbox_progression_and_events(client: TestClient):
     )
     assert res_auth.status_code == 200
     assert res_auth.json()["correct"] is True
-    assert res_auth.json()["total_xp"] == xp_before + 25
+    assert res_auth.json()["xp_earned"] == 25
+    xp_after_l1 = xp_before + 25 + res_auth.json().get("quest_xp_awarded", 0)
+    assert res_auth.json()["total_xp"] == xp_after_l1
 
     # Replaying the exact same completed lesson session is rejected with 409
     res_replay = client.post(
@@ -442,7 +444,7 @@ def test_dynamic_quizzes_sandbox_progression_and_events(client: TestClient):
     )
     assert res_repeat.status_code == 200
     assert res_repeat.json()["xp_earned"] == 0
-    assert res_repeat.json()["total_xp"] == xp_before + 25
+    assert res_repeat.json()["total_xp"] == xp_after_l1 + res_repeat.json().get("quest_xp_awarded", 0)
 
     # Full 5-question dynamic chapter quiz covering all 5 question types
     chap_quiz = client.post(

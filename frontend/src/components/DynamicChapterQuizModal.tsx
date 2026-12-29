@@ -29,6 +29,7 @@ import type {
 import { attachDialogLightDismissFallback } from '../utils/dialogHelpers';
 import { hasExploredModuleTheory, markModuleTheoryExplored } from '../utils/theoryProgress';
 import { formatQuestionTypeLabel } from '../utils/questionLabels';
+import { ActivityRewardPills } from './ActivityRewardPills';
 import { PythonCodeEditor } from './PythonCodeEditor';
 import { StudyMaterialReader } from './StudyMaterialReader';
 import { playFeedbackTone } from '../utils/soundEffects';
@@ -414,6 +415,11 @@ function DynamicChapterQuizModalInner({
                   {result.xp_cap_notice}
                 </p>
               )}
+              <ActivityRewardPills
+                streakUpdate={result.streak_update}
+                questsUpdated={result.quests_updated}
+                className="mt-3 justify-center"
+              />
             </div>
 
             <div className="rounded-2xl border-2 border-[#263640] bg-[#131F24] p-4 text-center">

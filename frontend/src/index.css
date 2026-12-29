@@ -152,8 +152,18 @@ html[data-theme="light"] .bg-\[\#1A181B\] {
 /* Status Banners, Badges & Alerts in Light Mode */
 html[data-theme="light"] .bg-\[\#142913\],
 html[data-theme="light"] .bg-\[\#142913\]\/60,
+html[data-theme="light"] .bg-\[\#142913\]\/85,
 html[data-theme="light"] .bg-\[\#142619\] {
   background-color: #dcfce7 !important;
+}
+
+html[data-theme="light"] .bg-\[\#20162E\] {
+  background-color: #f3e8ff !important;
+}
+
+html[data-theme="light"] .bg-\[\#0B101E\]\/75,
+html[data-theme="light"] .bg-\[\#0B101E\]\/80 {
+  background-color: rgba(214, 236, 255, 0.92) !important;
 }
 
 html[data-theme="light"] .bg-\[\#2C1418\],
@@ -249,8 +259,40 @@ html[data-theme="light"] .text-purple-200 {
   color: #4c1d95 !important;
 }
 
-html[data-theme="light"] .text-sky-200 {
+html[data-theme="light"] .text-sky-200,
+html[data-theme="light"] .text-sky-300,
+html[data-theme="light"] .text-cyan-200,
+html[data-theme="light"] .text-cyan-300 {
   color: #075985 !important;
+}
+
+/* Native switch control accent & accessible focus indicator (Modern Web Guidance) */
+input[type="checkbox"][switch] {
+  accent-color: #1cb0f6;
+  cursor: pointer;
+}
+
+input[type="checkbox"][switch]:focus-visible {
+  outline: 3px solid #ff9600;
+  outline-offset: 3px;
+}
+
+/* Smooth progressive disclosure animation for native <details> (Modern Web Guidance) */
+details.pyrex-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.pyrex-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.pyrex-disclosure::details-content {
+    transition: block-size 0.25s ease-in-out, content-visibility 0.25s ease-in-out;
+    transition-behavior: allow-discrete;
+  }
 }
 
 /* Keep solid colored buttons & pills crisp dark ink in light mode */

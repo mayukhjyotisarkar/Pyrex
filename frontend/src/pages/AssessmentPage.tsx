@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { formatQuestionTypeLabel } from '../utils/questionLabels';
+import { ActivityRewardPills } from '../components/ActivityRewardPills';
 import { PixelHourglassLoader, RetroCoinAnimation } from '../components/LottieWidgets';
 import { MascotGuideCard } from '../components/MascotStages';
 import { FloatingCloudPair } from '../components/PixelCloudDecor';
@@ -332,6 +333,12 @@ export function AssessmentPage() {
                 {result.xp_cap_notice}
               </p>
             )}
+
+            <ActivityRewardPills
+              streakUpdate={result.streak_update}
+              questsUpdated={result.quests_updated}
+              className="mt-4 justify-center"
+            />
 
             {result.new_achievements.length > 0 && (
               <div className="mt-5 rounded-2xl border border-[#FF9600]/40 bg-[#FF9600]/10 p-4">

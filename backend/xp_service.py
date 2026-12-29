@@ -673,6 +673,7 @@ def execute_submit_transaction(
     request_hash: str | None,
     response_validator: Callable[[dict[str, Any]], T],
     tx_id_holder: list[int] | None = None,
+    quest_tx_id_holders: dict[str, list[int]] | None = None,
     max_duplicate_retries: int = 1,
 ) -> T:
     """Run an HTTP submit transaction while gracefully resolving snapshot DuplicateKeyError races.
@@ -703,6 +704,8 @@ def execute_submit_transaction(
                     return response_validator(cached)
             if tx_id_holder is not None:
                 tx_id_holder.clear()
+            if quest_tx_id_holders is not None:
+                quest_tx_id_holders.clear()
             if attempt < max_duplicate_retries:
                 continue
             raise PermissionError("CONCURRENT_DUPLICATE_SUBMISSION") from exc

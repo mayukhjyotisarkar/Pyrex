@@ -39,6 +39,44 @@ class LessonRewardOutcome:
     new_achievements: list[AchievementOut] = field(default_factory=list)
 
 
+def compute_unlocked_module_ids(
+    modules: list[ModuleDoc],
+    user: UserDoc | None,
+    completed_ids: set[int],
+) -> set[int]:
+    """Single authoritative module-unlock calculator shared by API routes and quest eligibility.
+
+    - Level 1 is always unlocked (including guests).
+    - Authenticated users unlock all levels with `order_index <= assessed_level`.
+    - Clearing a module's Star Milestone lesson (or all lessons if none marked milestone)
+      unlocks the next sequential module.
+    """
+    unlocked: set[int] = set()
+    if not modules:
+        return unlocked
+
+    unlocked.add(modules[0].id)
+    if user is None:
+        return unlocked
+
+    assessed = max(1, int(user.assessed_level))
+    for idx, mod in enumerate(modules):
+        if mod.order_index <= assessed:
+            unlocked.add(mod.id)
+        if idx > 0:
+            prev_mod = modules[idx - 1]
+            milestone_lessons = [lesson for lesson in prev_mod.lessons if lesson.is_milestone]
+            prev_cleared = (
+                any(lesson.id in completed_ids for lesson in milestone_lessons)
+                if milestone_lessons
+                else all(lesson.id in completed_ids for lesson in prev_mod.lessons)
+            )
+            if prev_cleared:
+                unlocked.add(mod.id)
+
+    return unlocked
+
+
 def complete_lesson_in_session(
     db: Database[dict[str, Any]],
     session: ClientSession,

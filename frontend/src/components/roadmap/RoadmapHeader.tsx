@@ -1,4 +1,4 @@
-import { Check, Compass, Flame, Lock, Play, Sparkles, Trophy } from 'lucide-react';
+import { Check, Compass, Flame, Lock, Play, Snowflake, Sparkles, Trophy } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { getWorldMeta } from '../../data/roadmapWorlds';
 import type { CharacterClassInfo, ModuleItem, User } from '../../types/pyrex';
@@ -18,6 +18,7 @@ interface RoadmapHeaderProps {
   onJumpToWorld: (moduleId: number) => void;
   onContinueActive: () => void;
   hasActiveLesson: boolean;
+  onOpenStreakDialog?: () => void;
 }
 
 export function RoadmapHeader({
@@ -33,10 +34,13 @@ export function RoadmapHeader({
   onJumpToWorld,
   onContinueActive,
   hasActiveLesson,
+  onOpenStreakDialog,
 }: RoadmapHeaderProps) {
   const level = user?.character_level ?? 1;
   const xp = user?.xp ?? 0;
   const streak = user?.streak ?? 0;
+  const freezes = user?.streak_freezes ?? 1;
+  const streakStatus = user?.streak_status ?? 'not_started';
   const accent = characterInfo?.theme_color ?? '#FF9600';
 
   return (
@@ -114,15 +118,43 @@ export function RoadmapHeader({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 rounded-xl border border-[#263640] bg-[#0B101E] px-3 py-2">
-            <Flame className="h-4 w-4 fill-[#FF9600] text-[#FF9600]" />
-            <div>
-              <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
-                Streak
-              </p>
-              <p className="font-vt text-lg leading-none tracking-wide text-white">{streak}d</p>
+          {isAuthenticated && onOpenStreakDialog ? (
+            <button
+              type="button"
+              onClick={onOpenStreakDialog}
+              data-testid="roadmap-streak-button"
+              title="Inspect Streak Calendar, Freezes & Timezone"
+              className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-left transition-colors ${
+                streakStatus === 'freeze_protected'
+                  ? 'border-[#1CB0F6]/70 bg-[#151E28] hover:border-[#1CB0F6]'
+                  : user?.qualified_today
+                    ? 'border-[#58CC02]/60 bg-[#142913] hover:border-[#58CC02]'
+                    : 'border-[#263640] bg-[#0B101E] hover:border-[#FF9600]'
+              }`}
+            >
+              {streakStatus === 'freeze_protected' ? (
+                <Snowflake className="h-4 w-4 text-[#1CB0F6]" />
+              ) : (
+                <Flame className="h-4 w-4 fill-[#FF9600] text-[#FF9600]" />
+              )}
+              <div>
+                <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                  Streak • ❄{freezes}
+                </p>
+                <p className="font-vt text-lg leading-none tracking-wide text-white">{streak}d</p>
+              </div>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 rounded-xl border border-[#263640] bg-[#0B101E] px-3 py-2">
+              <Flame className="h-4 w-4 fill-[#FF9600] text-[#FF9600]" />
+              <div>
+                <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                  Streak
+                </p>
+                <p className="font-vt text-lg leading-none tracking-wide text-white">{streak}d</p>
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="flex items-center gap-2 rounded-xl border border-[#263640] bg-[#0B101E] px-3 py-2">
             <Sparkles className="h-4 w-4 text-[#58CC02]" />

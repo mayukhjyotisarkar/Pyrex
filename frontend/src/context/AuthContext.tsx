@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ApiError,
   fetchMe,
@@ -6,6 +6,7 @@ import {
   loginUser,
   registerUser,
   setStoredToken,
+  updateStreakPreferences,
 } from '../services/api';
 import type { User } from '../types/pyrex';
 import { setActiveTheoryUser } from '../utils/theoryProgress';
@@ -18,6 +19,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [showPostLoginWelcome, setShowPostLoginWelcome] = useState<boolean>(false);
   const [welcomeVariant, setWelcomeVariant] = useState<WelcomeAnimationVariant>('login');
   const [welcomeCourseTitle, setWelcomeCourseTitle] = useState<string | null>(null);
+  const autoTzSyncedUserRef = useRef<number | null>(null);
 
   const dismissPostLoginWelcome = useCallback(() => {
     setShowPostLoginWelcome(false);
@@ -94,10 +96,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setToken(null);
       setUser(null);
       setShowPostLoginWelcome(false);
+      autoTzSyncedUserRef.current = null;
     };
     window.addEventListener('pyrex:auth-expired', onAuthExpired);
     return () => window.removeEventListener('pyrex:auth-expired', onAuthExpired);
   }, []);
+
+  // One-time silent IANA timezone auto-sync for users still on default UTC without a manual override
+  useEffect(() => {
+    if (!user || !token) return;
+    if (autoTzSyncedUserRef.current === user.id) return;
+    if ((user.timezone && user.timezone !== 'UTC') || user.timezone_manually_set) {
+      autoTzSyncedUserRef.current = user.id;
+      return;
+    }
+    let detectedTz = '';
+    try {
+      detectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    } catch {
+      detectedTz = '';
+    }
+    autoTzSyncedUserRef.current = user.id;
+    if (!detectedTz || detectedTz === 'UTC') return;
+
+    let active = true;
+    updateStreakPreferences({ timezone: detectedTz, auto_detected: true })
+      .then((res) => {
+        if (active && res.user) {
+          setUser(res.user);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: user remains safely on UTC and can set timezone manually in Streak Dialog
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [user, token]);
 
   const login = useCallback(async (email: string, password: string) => {
     const res = await loginUser({ email, password });

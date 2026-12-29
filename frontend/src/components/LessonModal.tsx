@@ -31,6 +31,7 @@ import type {
 } from '../types/pyrex';
 import { PythonCodeEditor } from './PythonCodeEditor';
 import { OwlMascot } from './OwlMascot';
+import { ActivityRewardPills } from './ActivityRewardPills';
 import { StudyMaterialReader } from './StudyMaterialReader';
 import { attachDialogLightDismissFallback } from '../utils/dialogHelpers';
 import { formatQuestionTypeLabel } from '../utils/questionLabels';
@@ -898,6 +899,11 @@ export function LessonWorkspace({
                         ))}
                       </div>
                     )}
+                    <ActivityRewardPills
+                      streakUpdate={submitResult.streak_update}
+                      questsUpdated={submitResult.quests_updated}
+                      className="mt-2"
+                    />
                   </div>
                 </>
               ) : (
