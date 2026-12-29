@@ -286,9 +286,17 @@ export function EvolutionPage() {
                 <div>
                   <div className="flex items-center justify-between">
                     <span
-                      className="rounded-md px-2 py-0.5 text-[10px] font-black uppercase text-[#0B101E]"
-                      style={{ backgroundColor: item.color }}
+                      className="inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] font-black uppercase text-white"
+                      style={{
+                        borderColor: item.color,
+                        backgroundColor: isLight ? '#F8FAFC' : '#131F24',
+                      }}
                     >
+                      <span
+                        aria-hidden="true"
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: item.color }}
+                      />
                       {item.slot}
                     </span>
                     <span className="text-[10px] font-bold uppercase text-slate-400">
@@ -318,7 +326,7 @@ export function EvolutionPage() {
                           : 'Equip'}
                     </button>
                   ) : (
-                    <p className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500">
+                    <p className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-300">
                       <Lock className="h-3 w-3" />
                       {item.source}
                     </p>
@@ -435,7 +443,19 @@ export function EvolutionPage() {
                   >
                     <div className="min-w-0">
                       <p className="truncate text-xs font-bold text-white">{tx.description}</p>
-                      <p className="text-[10px] font-bold uppercase text-slate-500">{tx.source}</p>
+                      <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] font-bold uppercase text-slate-400">
+                        <span>{tx.source.replace(/_/g, ' ')}</span>
+                        {tx.counts_for_weekly === false && (
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-slate-300">
+                            All-Time Only
+                          </span>
+                        )}
+                        {typeof tx.multiplier === 'number' && tx.multiplier < 1 && (
+                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200">
+                            {Math.round(tx.multiplier * 100)}% XP
+                          </span>
+                        )}
+                      </p>
                     </div>
                     <span className="shrink-0 font-vt text-lg leading-none tracking-wide text-[#58CC02]">
                       +{tx.amount} XP

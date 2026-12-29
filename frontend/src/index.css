@@ -249,6 +249,10 @@ html[data-theme="light"] .text-purple-200 {
   color: #4c1d95 !important;
 }
 
+html[data-theme="light"] .text-sky-200 {
+  color: #075985 !important;
+}
+
 /* Keep solid colored buttons & pills crisp dark ink in light mode */
 html[data-theme="light"] .bg-\[\#1CB0F6\],
 html[data-theme="light"] .bg-\[\#58CC02\],

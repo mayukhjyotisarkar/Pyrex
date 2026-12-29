@@ -113,10 +113,13 @@ export function AssessmentPage() {
       setSubmitting(true);
       setError(null);
       try {
-        const res = await submitAssessment({
-          assessment_id: activeSession.assessment_id,
-          answers: answersRef.current,
-        });
+        const res = await submitAssessment(
+          {
+            assessment_id: activeSession.assessment_id,
+            answers: answersRef.current,
+          },
+          `assessment-submit-${activeSession.assessment_id}`
+        );
         setResult(res);
         setUserProfile(res.user);
         triggerCelebrate();
@@ -320,6 +323,15 @@ export function AssessmentPage() {
             >
               {result.mascot_message}
             </MascotGuideCard>
+
+            {result.xp_cap_notice && (
+              <p
+                role="status"
+                className="mt-4 rounded-2xl border border-amber-400/40 bg-amber-500/15 px-4 py-2.5 text-xs font-semibold leading-relaxed text-amber-100"
+              >
+                {result.xp_cap_notice}
+              </p>
+            )}
 
             {result.new_achievements.length > 0 && (
               <div className="mt-5 rounded-2xl border border-[#FF9600]/40 bg-[#FF9600]/10 p-4">

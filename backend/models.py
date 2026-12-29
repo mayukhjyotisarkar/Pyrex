@@ -15,6 +15,8 @@ class UserDoc(BaseModel):
     username_lower: str = ""
     hashed_password: str
     xp: int = 0
+    xp_version: int = 0
+    last_xp_at: datetime | None = None
     streak: int = 1
     avatar_color: str = "#FF9600"
     character_class: str | None = None  # mage | swordmaster | beast_tamer | healer | wanderer
@@ -133,11 +135,15 @@ class QuizSessionDoc(BaseModel):
     questions: list[DynamicQuestionDoc] = Field(default_factory=list)
     started_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     submitted_at: datetime | None = None
+    attempt_count: int = 0
     score: int | None = None
     correct_count: int = 0
     total_questions: int = 0
     passed: bool = False
     xp_awarded: int = 0
+    xp_transaction_id: int | None = None
+    xp_cap_notice: str = ""
+    reward_status: str = ""
 
 
 class QuestionHistoryDoc(BaseModel):
@@ -212,21 +218,48 @@ class UserProgressDoc(BaseModel):
     module_id: int
     completed: bool = True
     xp_earned: int = 0
+    attempt_count: int = 1
+    completion_count: int = 1
     completed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_completed_at: datetime | None = None
+    xp_transaction_id: int | None = None
 
 
 class XPTransactionDoc(BaseModel):
-    """Auditable XP ledger entry powering weekly/all-time leaderboards and progression."""
+    """Authoritative auditable XP ledger entry powering cached balances and leaderboards."""
 
     model_config = ConfigDict(extra="ignore")
 
     id: int
     user_id: int
     amount: int
-    source: str  # lesson | assessment | event | welcome | achievement | quiz
+    raw_amount: int | None = None
+    multiplier: float = 1.0
+    source: str  # lesson | quiz | assessment | event | welcome | achievement | coding_challenge | revision_quest | daily_quest | milestone_bonus | migration_reconcile | admin_adjustment
     reference_id: str = ""
+    idempotency_key: str = ""
+    counts_for_weekly: bool = True
+    week_key: str = ""
+    day_key: str = ""
     description: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @model_validator(mode="after")
+    def _populate_ledger_derived_fields(self) -> "XPTransactionDoc":
+        ts = self.created_at
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        else:
+            ts = ts.astimezone(timezone.utc)
+        if not self.week_key:
+            iso = ts.isocalendar()
+            self.week_key = f"{iso.year}-W{iso.week:02d}"
+        if not self.day_key:
+            self.day_key = ts.strftime("%Y-%m-%d")
+        if self.raw_amount is None:
+            self.raw_amount = self.amount
+        return self
 
 
 class AssessmentDoc(BaseModel):

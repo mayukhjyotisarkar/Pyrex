@@ -175,7 +175,7 @@ export function LessonWorkspace({
   onNextLesson,
   onExit,
 }: LessonWorkspaceProps) {
-  const { applyXpUpdate, refreshUser, triggerCourseComplete } = useAuth();
+  const { applyXpUpdate, refreshUser, setUserProfile, triggerCourseComplete } = useAuth();
   const { setLessonActive } = useMascot();
 
   // Hide the floating corner mascot while a lesson is active
@@ -208,6 +208,7 @@ export function LessonWorkspace({
   const [studyLoadedModuleId, setStudyLoadedModuleId] = useState<number | null>(null);
   const [questionNonce, setQuestionNonce] = useState(0);
   const questionReqIdRef = useRef(0);
+  const submitIdemRef = useRef<{ sig: string; key: string } | null>(null);
 
   const loadingStudy = studyLoadedModuleId !== lesson.module_id;
 
@@ -306,16 +307,29 @@ export function LessonWorkspace({
     if (!question || sessionId === null) return;
     setIsSubmitting(true);
     setAuthError(false);
+    const answerSig = `${sessionId}:${question.id}:${
+      usesCodeEditor ? code : usesChoiceCards ? String(selectedChoice) : textAnswer
+    }`;
+    if (!submitIdemRef.current || submitIdemRef.current.sig !== answerSig) {
+      const rand =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      submitIdemRef.current = { sig: answerSig, key: `lesson-${sessionId}-${rand}` };
+    }
     try {
-      const res = await submitLesson({
-        module_id: lesson.module_id,
-        lesson_id: lesson.id,
-        session_id: sessionId,
-        question_id: question.id,
-        code: usesCodeEditor ? code : undefined,
-        selected_choice_index: usesChoiceCards ? selectedChoice ?? undefined : undefined,
-        text_answer: usesTextInput ? textAnswer : undefined,
-      });
+      const res = await submitLesson(
+        {
+          module_id: lesson.module_id,
+          lesson_id: lesson.id,
+          session_id: sessionId,
+          question_id: question.id,
+          code: usesCodeEditor ? code : undefined,
+          selected_choice_index: usesChoiceCards ? selectedChoice ?? undefined : undefined,
+          text_answer: usesTextInput ? textAnswer : undefined,
+        },
+        submitIdemRef.current.key
+      );
       setSubmitResult(res);
       if (usesCodeEditor) {
         setStdout(res.stdout);
@@ -323,7 +337,9 @@ export function LessonWorkspace({
       }
       if (res.correct) {
         if (soundEnabled) playFeedbackTone('success');
-        if (typeof res.total_xp === 'number') {
+        if (res.user) {
+          setUserProfile(res.user);
+        } else if (typeof res.total_xp === 'number') {
           applyXpUpdate(res.total_xp, lesson.id);
           void refreshUser();
         }
@@ -831,17 +847,30 @@ export function LessonWorkspace({
                 <>
                   <CheckCircle2 className="h-8 w-8 shrink-0 text-[#58CC02]" />
                   <div>
-                    <p className="flex items-center gap-2 font-silkscreen text-sm font-bold text-[#89E219]">
-                      Quest Complete!
+                    <p className="flex flex-wrap items-center gap-2 font-silkscreen text-sm font-bold text-[#89E219]">
+                      {submitResult.already_completed ? 'Practice Complete!' : 'Quest Complete!'}
                       {submitResult.xp_earned > 0 && (
                         <span className="inline-flex items-center gap-1 rounded-lg bg-[#58CC02]/20 px-2 py-0.5 font-sans text-xs font-extrabold tabular-nums">
                           +{submitResult.xp_earned} XP
+                        </span>
+                      )}
+                      {submitResult.already_completed && (
+                        <span className="inline-flex items-center rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 py-0.5 font-sans text-[11px] font-extrabold text-sky-200">
+                          Practice Replay
                         </span>
                       )}
                     </p>
                     <p className="text-sm font-semibold text-emerald-100">
                       {submitResult.mascot_feedback}
                     </p>
+                    {submitResult.xp_cap_notice && (
+                      <p
+                        role="status"
+                        className="mt-1.5 rounded-lg border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-100"
+                      >
+                        {submitResult.xp_cap_notice}
+                      </p>
+                    )}
                     {submitResult.explanation && (
                       <p className="mt-1 text-xs text-emerald-200/80">{submitResult.explanation}</p>
                     )}

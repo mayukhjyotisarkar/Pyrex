@@ -228,7 +228,11 @@ export interface DynamicQuizSubmitResponse {
   accuracy_pct: number;
   passed: boolean;
   xp_earned: number;
+  raw_xp?: number | null;
   total_xp: number | null;
+  already_completed?: boolean;
+  reward_kind?: string;
+  xp_cap_notice?: string | null;
   mascot_feedback: string;
   results: DynamicQuestionGrade[];
   leveled_up: boolean;
@@ -238,12 +242,17 @@ export interface DynamicQuizSubmitResponse {
   mascot_stage: number | null;
   unlocked_next_module: number | null;
   new_achievements: AchievementItem[];
+  user?: User | null;
 }
 
 export interface LessonSubmitResponse {
   correct: boolean;
   xp_earned: number;
+  raw_xp?: number | null;
   total_xp: number | null;
+  already_completed?: boolean;
+  reward_kind?: string;
+  xp_cap_notice?: string | null;
   mascot_feedback: string;
   explanation?: string;
   stdout: string;
@@ -255,6 +264,7 @@ export interface LessonSubmitResponse {
   mascot_stage: number | null;
   unlocked_next_module: number | null;
   new_achievements: AchievementItem[];
+  user?: User | null;
 }
 
 export interface CodeRunResponse {
@@ -296,6 +306,7 @@ export interface AssessmentSubmitResponse {
   recommended_level: number;
   proficiency_label: string;
   xp_awarded: number;
+  xp_cap_notice?: string | null;
   mascot_message: string;
   user: User;
   new_achievements: AchievementItem[];
@@ -314,9 +325,26 @@ export interface MascotStageInfo {
 export interface XPTransaction {
   id: number;
   amount: number;
+  raw_amount?: number | null;
+  multiplier?: number;
   source: string;
+  counts_for_weekly?: boolean;
+  idempotency_key?: string;
   description: string;
   created_at: string;
+}
+
+export interface XPLedgerSummary {
+  cached_xp: number;
+  ledger_sum: number;
+  is_consistent: boolean;
+  daily_weekly_xp_today: number;
+  daily_soft_cap: number;
+  current_daily_multiplier: number;
+  rewarded_chapter_quizzes_today: number;
+  chapter_quiz_full_limit: number;
+  chapter_quiz_half_limit: number;
+  transactions: XPTransaction[];
 }
 
 export interface DashboardResponse {
@@ -421,6 +449,7 @@ export interface EventSubmitResponse {
   time_taken_seconds: number;
   timed_out?: boolean;
   xp_awarded: number;
+  xp_cap_notice?: string | null;
   unlocked_cosmetic: CosmeticItem | null;
   rank: number;
   mascot_feedback: string;

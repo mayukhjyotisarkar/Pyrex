@@ -1,15 +1,18 @@
 import os
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import certifi
 from dotenv import load_dotenv
-from pymongo import ASCENDING, MongoClient, ReturnDocument
+from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
 from pymongo.database import Database
 
 # Load backend/.env without overriding already-set environment variables (e.g., pytest overrides)
 load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 
+_db_lock = threading.RLock()
 _client: MongoClient[dict[str, Any]] | None = None
 _database: Database[dict[str, Any]] | None = None
 
@@ -33,6 +36,12 @@ def _build_client(uri: str) -> MongoClient[dict[str, Any]]:
     client_kwargs: dict[str, Any] = {
         "serverSelectionTimeoutMS": 10000,
     }
+    if "connecttimeoutms=" not in lower_uri:
+        client_kwargs["connectTimeoutMS"] = 10000
+    if "sockettimeoutms=" not in lower_uri:
+        client_kwargs["socketTimeoutMS"] = 30000
+    if "retrywrites=" not in lower_uri:
+        client_kwargs["retryWrites"] = True
     if lower_uri.startswith("mongodb+srv://") or "tls=true" in lower_uri or "ssl=true" in lower_uri:
         client_kwargs["tlsCAFile"] = certifi.where()
     return MongoClient(uri, **client_kwargs)
@@ -58,6 +67,19 @@ def ensure_indexes(db: Database[dict[str, Any]]) -> None:
         name="uq_users_username_lower",
     )
 
+    # Ensure last_xp_at is always populated on users so idx_users_xp_leaderboard serves sorts directly
+    for raw_u in db["users"].find(
+        {"$or": [{"last_xp_at": {"$exists": False}}, {"last_xp_at": None}]},
+        {"_id": 1, "created_at": 1},
+    ):
+        fallback_dt = raw_u.get("created_at") or datetime.now(timezone.utc)
+        db["users"].update_one({"_id": raw_u["_id"]}, {"$set": {"last_xp_at": fallback_dt}})
+
+    db["users"].create_index(
+        [("xp", DESCENDING), ("last_xp_at", ASCENDING), ("id", ASCENDING)],
+        name="idx_users_xp_leaderboard",
+    )
+
     db["modules"].create_index([("id", ASCENDING)], unique=True, name="uq_modules_id")
     db["modules"].create_index(
         [("order_index", ASCENDING)], unique=True, name="uq_modules_order_index"
@@ -72,8 +94,44 @@ def ensure_indexes(db: Database[dict[str, Any]]) -> None:
     )
     db["user_progress"].create_index([("user_id", ASCENDING)], name="idx_user_progress_user_id")
 
+    db["xp_transactions"].create_index([("id", ASCENDING)], unique=True, name="uq_xp_tx_id")
+    db["xp_transactions"].create_index(
+        [("idempotency_key", ASCENDING)],
+        unique=True,
+        partialFilterExpression={"idempotency_key": {"$type": "string", "$gt": ""}},
+        name="uq_xp_tx_idempotency",
+    )
     db["xp_transactions"].create_index([("user_id", ASCENDING)], name="idx_xp_tx_user_id")
     db["xp_transactions"].create_index([("created_at", ASCENDING)], name="idx_xp_tx_created_at")
+    db["xp_transactions"].create_index(
+        [("user_id", ASCENDING), ("created_at", DESCENDING)],
+        name="idx_xp_tx_user_created_desc",
+    )
+    db["xp_transactions"].create_index(
+        [("user_id", ASCENDING), ("day_key", ASCENDING), ("source", ASCENDING)],
+        name="idx_xp_tx_user_day_source",
+    )
+    db["xp_transactions"].create_index(
+        [("counts_for_weekly", ASCENDING), ("created_at", DESCENDING), ("user_id", ASCENDING)],
+        name="idx_xp_tx_weekly_created",
+    )
+    db["xp_transactions"].create_index(
+        [("week_key", ASCENDING), ("counts_for_weekly", ASCENDING), ("user_id", ASCENDING)],
+        name="idx_xp_tx_week_key_user",
+    )
+
+    db["idempotency_records"].create_index(
+        [("user_id", ASCENDING), ("endpoint", ASCENDING), ("key", ASCENDING)],
+        unique=True,
+        name="uq_idempotency_user_endpoint_key",
+    )
+    db["idempotency_records"].create_index(
+        [("created_at", ASCENDING)],
+        expireAfterSeconds=7 * 24 * 3600,
+        name="ttl_idempotency_records_7d",
+    )
+    # Pre-create counters collection so atomic sequence operations never race collection catalog locks
+    db["counters"].update_one({"_id": "__init__"}, {"$setOnInsert": {"seq": 0}}, upsert=True)
 
     db["assessments"].create_index([("id", ASCENDING)], unique=True, name="uq_assessments_id")
     db["assessments"].create_index([("user_id", ASCENDING)], name="idx_assessments_user_id")
@@ -125,39 +183,65 @@ def ensure_indexes(db: Database[dict[str, Any]]) -> None:
     )
 
 
+def _assert_replica_set_ready(client: MongoClient[dict[str, Any]]) -> None:
+    """Verify MongoDB supports multi-document ACID transactions (Replica Set or mongos)."""
+    hello = client.admin.command("hello")
+    is_rs = bool(hello.get("setName"))
+    is_mongos = hello.get("msg") == "isdbgrid"
+    if not (is_rs or is_mongos):
+        client.close()
+        raise RuntimeError(
+            "Pyrex requires a MongoDB replica set (Atlas or local `--replSet rs0`) for "
+            "atomic XP ledger transactions, but the connected server is standalone. "
+            "Run `backend/scripts/start_local_rs.ps1` and set "
+            "`MONGODB_URI=mongodb://127.0.0.1:27018/?replicaSet=rs0` in `backend/.env`."
+        )
+
+
 def connect_db() -> Database[dict[str, Any]]:
-    """Initialize the MongoDB client, verify connectivity, and ensure indexes."""
+    """Initialize the MongoDB client (thread-safe), verify replica-set support, and ensure indexes."""
     global _client, _database
     if _database is not None:
         return _database
 
-    uri = get_mongodb_uri()
-    db_name = get_mongodb_db_name()
+    with _db_lock:
+        if _database is not None:
+            return _database
 
-    client = _build_client(uri)
-    client.admin.command("ping")
-    db = client[db_name]
-    ensure_indexes(db)
+        uri = get_mongodb_uri()
+        db_name = get_mongodb_db_name()
 
-    _client = client
-    _database = db
-    return db
+        client = _build_client(uri)
+        try:
+            client.admin.command("ping")
+            _assert_replica_set_ready(client)
+            db = client[db_name]
+            ensure_indexes(db)
+        except Exception:
+            client.close()
+            raise
+
+        _client = client
+        _database = db
+        return db
 
 
 def close_db() -> None:
-    """Close the active MongoDB client and reset cached handles."""
+    """Close the active MongoDB client and reset cached handles (thread-safe)."""
     global _client, _database
-    if _client is not None:
-        _client.close()
-    _client = None
-    _database = None
+    with _db_lock:
+        if _client is not None:
+            _client.close()
+        _client = None
+        _database = None
 
 
 def get_db() -> Database[dict[str, Any]]:
     """FastAPI dependency returning the active PyMongo Database instance."""
-    if _database is None:
-        return connect_db()
-    return _database
+    db = _database
+    if db is not None:
+        return db
+    return connect_db()
 
 
 def get_next_sequence(db: Database[dict[str, Any]], name: str) -> int:

@@ -162,11 +162,15 @@ export function EventsPage() {
         Math.round((Date.now() - startTimeRef.current) / 1000)
       );
       try {
-        const res = await submitEventEntry(ev.id, {
-          session_id: ev.session_id,
-          answers: answersRef.current,
-          time_taken_seconds: Math.min(elapsed, ev.time_limit_seconds),
-        });
+        const res = await submitEventEntry(
+          ev.id,
+          {
+            session_id: ev.session_id,
+            answers: answersRef.current,
+            time_taken_seconds: Math.min(elapsed, ev.time_limit_seconds),
+          },
+          `event-submit-${ev.id}-${ev.session_id}`
+        );
         setSubmitResult(res);
         setCompeting(false);
         setUserProfile(res.user);
@@ -492,6 +496,14 @@ export function EventsPage() {
                         </Link>
                       )}
                     </div>
+                    {submitResult.xp_cap_notice && (
+                      <p
+                        role="status"
+                        className="mx-auto mt-3 max-w-xl rounded-xl border border-amber-400/40 bg-amber-500/15 px-3.5 py-2 text-xs font-semibold leading-relaxed text-amber-100"
+                      >
+                        {submitResult.xp_cap_notice}
+                      </p>
+                    )}
                   </div>
 
                   <MascotGuideCard stage={submitResult.user.mascot_stage} title="Pip — Arena Judge">

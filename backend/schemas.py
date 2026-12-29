@@ -283,7 +283,11 @@ class DynamicQuizSubmitResponse(BaseModel):
     accuracy_pct: int
     passed: bool
     xp_earned: int
+    raw_xp: int | None = None
     total_xp: int | None = None
+    already_completed: bool = False
+    reward_kind: str = ""
+    xp_cap_notice: str | None = None
     mascot_feedback: str
     results: list[DynamicQuestionGradeOut] = []
     leveled_up: bool = False
@@ -293,6 +297,7 @@ class DynamicQuizSubmitResponse(BaseModel):
     mascot_stage: int | None = None
     unlocked_next_module: int | None = None
     new_achievements: list[AchievementOut] = []
+    user: UserOut | None = None
 
 
 class LessonSubmitRequest(BaseModel):
@@ -308,7 +313,11 @@ class LessonSubmitRequest(BaseModel):
 class LessonSubmitResponse(BaseModel):
     correct: bool
     xp_earned: int
+    raw_xp: int | None = None
     total_xp: int | None = None
+    already_completed: bool = False
+    reward_kind: str = ""
+    xp_cap_notice: str | None = None
     mascot_feedback: str
     explanation: str = ""
     stdout: str = ""
@@ -320,6 +329,7 @@ class LessonSubmitResponse(BaseModel):
     mascot_stage: int | None = None
     unlocked_next_module: int | None = None
     new_achievements: list[AchievementOut] = []
+    user: UserOut | None = None
 
 
 class CodeRunRequest(BaseModel):
@@ -379,6 +389,7 @@ class AssessmentSubmitResponse(BaseModel):
     recommended_level: int
     proficiency_label: str
     xp_awarded: int
+    xp_cap_notice: str | None = None
     mascot_message: str
     user: UserOut
     new_achievements: list[AchievementOut] = []
@@ -402,9 +413,26 @@ class MascotStageOut(BaseModel):
 class XPTransactionOut(BaseModel):
     id: int
     amount: int
+    raw_amount: int | None = None
+    multiplier: float = 1.0
     source: str
+    counts_for_weekly: bool = True
+    idempotency_key: str = ""
     description: str
     created_at: datetime
+
+
+class XPLedgerSummaryOut(BaseModel):
+    cached_xp: int
+    ledger_sum: int
+    is_consistent: bool
+    daily_weekly_xp_today: int
+    daily_soft_cap: int
+    current_daily_multiplier: float
+    rewarded_chapter_quizzes_today: int
+    chapter_quiz_full_limit: int
+    chapter_quiz_half_limit: int
+    transactions: list[XPTransactionOut] = []
 
 
 class DashboardOut(BaseModel):
@@ -525,6 +553,7 @@ class EventSubmitResponse(BaseModel):
     time_taken_seconds: int
     timed_out: bool = False
     xp_awarded: int
+    xp_cap_notice: str | None = None
     unlocked_cosmetic: CosmeticOut | None = None
     rank: int
     mascot_feedback: str

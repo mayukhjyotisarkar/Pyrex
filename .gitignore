@@ -3,6 +3,8 @@ backend/.venv/
 backend/__pycache__/
 backend/*.db
 backend/.mongodb-data/
+backend/.mongodb-rs0/
+backend/migrations/backups/
 backend/.pytest_cache/
 .pytest_cache/
 __pycache__/

@@ -119,7 +119,7 @@ function DynamicChapterQuizModalInner({
   onClose: () => void;
   onTheoryExplored?: (moduleId: number) => void;
 }) {
-  const { refreshUser, triggerCourseComplete } = useAuth();
+  const { refreshUser, setUserProfile, triggerCourseComplete } = useAuth();
   const initialExplored = hasExploredModuleTheory(module.id);
 
   const [activeTab, setActiveTab] = useState<'theory' | 'quiz'>(() =>
@@ -272,14 +272,21 @@ function DynamicChapterQuizModalInner({
     }));
 
     try {
-      const res = await submitDynamicQuiz({
-        session_id: session.session_id,
-        answers,
-      });
+      const res = await submitDynamicQuiz(
+        {
+          session_id: session.session_id,
+          answers,
+        },
+        `quiz-submit-${session.session_id}`
+      );
       setResult(res);
+      if (res.user) {
+        setUserProfile(res.user);
+      } else if (res.passed) {
+        void refreshUser();
+      }
       if (res.passed) {
         playFeedbackTone('success');
-        void refreshUser();
       } else {
         playFeedbackTone('error');
       }
@@ -397,6 +404,14 @@ function DynamicChapterQuizModalInner({
               {result.xp_earned > 0 && (
                 <p className="mt-2 inline-flex items-center gap-1 rounded-xl border border-[#FF9600]/40 bg-[#FF9600]/15 px-3 py-1 font-vt text-lg leading-none tracking-wide text-[#FF9600]">
                   +{result.xp_earned} XP Earned
+                </p>
+              )}
+              {result.xp_cap_notice && (
+                <p
+                  role="status"
+                  className="mx-auto mt-3 max-w-xl rounded-xl border border-amber-400/40 bg-amber-500/15 px-3.5 py-2 text-xs font-semibold leading-relaxed text-amber-100"
+                >
+                  {result.xp_cap_notice}
                 </p>
               )}
             </div>

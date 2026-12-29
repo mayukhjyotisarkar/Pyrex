@@ -14,6 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pymongo import ASCENDING, DESCENDING, ReturnDocument
+from pymongo.client_session import ClientSession
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
@@ -56,9 +57,8 @@ from models import (
     QuizSessionDoc,
     UserAchievementDoc,
     UserDoc,
-    UserProgressDoc,
-    XPTransactionDoc,
 )
+from progression_service import complete_lesson_in_session
 from question_generator import (
     generate_dynamic_questions,
     grade_dynamic_question,
@@ -112,9 +112,27 @@ from schemas import (
     UserLogin,
     UserOut,
     UserRegister,
+    XPLedgerSummaryOut,
     XPTransactionOut,
 )
 from seed import seed_curriculum, seed_demo_ecosystem, seed_events
+from xp_service import (
+    CHAPTER_QUIZ_FULL_XP_LIMIT,
+    CHAPTER_QUIZ_HALF_XP_LIMIT,
+    DAILY_SOFT_CAP_XP,
+    IdempotencyConflictError,
+    compute_bracketed_diminished_xp,
+    compute_ledger_sum,
+    compute_request_hash,
+    ensure_utc,
+    execute_submit_transaction,
+    get_daily_xp_stats,
+    grant_achievement_in_session,
+    grant_xp_in_session,
+    load_idempotency_response,
+    run_in_transaction,
+    save_idempotency_response_in_session,
+)
 
 
 logger = logging.getLogger("pyrex.api")
@@ -200,7 +218,7 @@ app.add_middleware(
     allow_origins=[origin.strip() for origin in cors_origins if origin.strip()],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Accept"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "Idempotency-Key"],
 )
 
 
@@ -221,14 +239,44 @@ async def add_security_headers(request: Request, call_next):
 # ---------------------------------------------------------------------------
 
 
+def _extract_idempotency_key(request: Request) -> str | None:
+    raw = (request.headers.get("Idempotency-Key") or "").strip()
+    if not raw:
+        return None
+    if len(raw) > 128:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key header must be 128 characters or fewer.",
+        )
+    return raw
+
+
+def _serialize_xp_tx(tx: dict[str, Any]) -> XPTransactionOut:
+    return XPTransactionOut(
+        id=int(tx["id"]),
+        amount=int(tx["amount"]),
+        raw_amount=int(tx["raw_amount"]) if tx.get("raw_amount") is not None else int(tx["amount"]),
+        multiplier=float(tx.get("multiplier", 1.0)),
+        source=tx["source"],
+        counts_for_weekly=bool(tx.get("counts_for_weekly", tx["source"] != "welcome")),
+        idempotency_key=str(tx.get("idempotency_key", "")),
+        description=tx.get("description", ""),
+        created_at=tx["created_at"],
+    )
+
+
 def _completed_lesson_ids(
-    db: Database[dict[str, Any]], user: UserDoc | None
+    db: Database[dict[str, Any]],
+    user: UserDoc | None,
+    *,
+    session: ClientSession | None = None,
 ) -> set[int]:
     if user is None:
         return set()
     cursor = db["user_progress"].find(
         {"user_id": user.id, "completed": True},
         {"_id": 0, "lesson_id": 1},
+        session=session,
     )
     return {int(doc["lesson_id"]) for doc in cursor}
 
@@ -303,74 +351,44 @@ def _grant_achievement(
     )
 
 
-def _grant_cosmetic(
-    db: Database[dict[str, Any]], user_id: int, cosmetic_id: str | None
+def _grant_cosmetic_in_session(
+    db: Database[dict[str, Any]],
+    session: ClientSession,
+    user_id: int,
+    cosmetic_id: str | None,
 ) -> CosmeticOut | None:
     if not cosmetic_id or cosmetic_id not in COSMETICS_CATALOG:
         return None
     meta = COSMETICS_CATALOG[cosmetic_id]
-    user_doc = db["users"].find_one({"id": user_id}, {"unlocked_cosmetics": 1, "equipped_cosmetics": 1})
+    user_doc = db["users"].find_one(
+        {"id": user_id},
+        {"unlocked_cosmetics": 1, "equipped_cosmetics": 1},
+        session=session,
+    )
     already = cosmetic_id in (user_doc.get("unlocked_cosmetics", []) if user_doc else [])
     if not already:
         db["users"].update_one(
             {"id": user_id},
             {"$addToSet": {"unlocked_cosmetics": cosmetic_id}},
+            session=session,
         )
     equipped = cosmetic_id in (user_doc.get("equipped_cosmetics", []) if user_doc else [])
     return CosmeticOut(**meta, unlocked=True, equipped=equipped)
 
 
-def _award_xp(
-    db: Database[dict[str, Any]],
-    user: UserDoc,
-    amount: int,
-    source: str,
-    reference_id: str,
-    description: str,
-) -> tuple[UserDoc, dict[str, Any], list[AchievementOut]]:
-    """Atomically increment user XP, record ledger transaction, and check evolution achievements."""
-    prev_info = compute_level_info(user.xp)
-    new_achievements: list[AchievementOut] = []
-
-    if amount > 0:
-        updated_doc = db["users"].find_one_and_update(
-            {"id": user.id},
-            {"$inc": {"xp": amount}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if updated_doc is not None:
-            user = UserDoc.model_validate(updated_doc)
-
-        tx = XPTransactionDoc(
-            id=get_next_sequence(db, "xp_transactions"),
-            user_id=user.id,
-            amount=amount,
-            source=source,
-            reference_id=reference_id,
-            description=description,
-        )
-        db["xp_transactions"].insert_one(tx.model_dump())
-
-    new_info = compute_level_info(user.xp)
-
-    if new_info["evolution_stage"] >= 2:
-        ach = _grant_achievement(db, user.id, "evolution_2")
-        if ach:
-            new_achievements.append(ach)
-
-    if new_info["mascot_stage"] >= 2:
-        ach = _grant_achievement(db, user.id, "mascot_awakened")
-        if ach:
-            new_achievements.append(ach)
-
-    meta = {
-        "leveled_up": new_info["character_level"] > prev_info["character_level"],
-        "new_level": new_info["character_level"],
-        "evolved": new_info["evolution_stage"] > prev_info["evolution_stage"],
-        "evolution_stage": new_info["evolution_stage"],
-        "mascot_stage": new_info["mascot_stage"],
-    }
-    return user, meta, new_achievements
+def _all_time_rank_for_user(db: Database[dict[str, Any]], user: UserDoc) -> int:
+    """Compute exact all-time rank using the indexed (xp DESC, last_xp_at ASC, id ASC) order."""
+    my_last = ensure_utc(user.last_xp_at or user.created_at)
+    ahead = db["users"].count_documents(
+        {
+            "$or": [
+                {"xp": {"$gt": user.xp}},
+                {"xp": user.xp, "last_xp_at": {"$lt": my_last}},
+                {"xp": user.xp, "last_xp_at": my_last, "id": {"$lt": user.id}},
+            ]
+        }
+    )
+    return ahead + 1
 
 
 def _user_achievements_list(db: Database[dict[str, Any]], user_id: int) -> list[AchievementOut]:
@@ -415,8 +433,13 @@ def _build_mascot_stage(stage_num: int) -> MascotStageOut:
     return MascotStageOut(**MASCOT_STAGES[idx])
 
 
-def _build_user_out(db: Database[dict[str, Any]], user: UserDoc) -> UserOut:
-    completed_ids = _completed_lesson_ids(db, user)
+def _build_user_out(
+    db: Database[dict[str, Any]],
+    user: UserDoc,
+    *,
+    session: ClientSession | None = None,
+) -> UserOut:
+    completed_ids = _completed_lesson_ids(db, user, session=session)
     modules = _all_modules_sorted(db)
     active_lesson_ids = {l.id for m in modules for l in m.lessons}
     active_completed_ids = completed_ids & active_lesson_ids
@@ -425,7 +448,9 @@ def _build_user_out(db: Database[dict[str, Any]], user: UserDoc) -> UserOut:
     ach_ids = [
         doc["achievement_id"]
         for doc in db["user_achievements"].find(
-            {"user_id": user.id}, {"_id": 0, "achievement_id": 1}
+            {"user_id": user.id},
+            {"_id": 0, "achievement_id": 1},
+            session=session,
         )
     ]
 
@@ -612,10 +637,17 @@ def _extract_flexible_answer(
 
 
 def _user_event_standing(
-    db: Database[dict[str, Any]], event_id: int, user_id: int
+    db: Database[dict[str, Any]],
+    event_id: int,
+    user_id: int,
+    *,
+    session: ClientSession | None = None,
 ) -> tuple[int | None, int | None]:
     """Return `(best_score, exact_rank)` for a user in an event even outside Top 25."""
-    entry = db["event_entries"].find_one({"event_id": event_id, "user_id": user_id})
+    entry = db["event_entries"].find_one(
+        {"event_id": event_id, "user_id": user_id},
+        session=session,
+    )
     if entry is None:
         return None, None
     my_score = int(entry["score"])
@@ -632,17 +664,21 @@ def _user_event_standing(
                     "user_id": {"$lt": user_id},
                 },
             ],
-        }
+        },
+        session=session,
     )
     return my_score, better_count + 1
 
 
 def _event_leaderboard(
-    db: Database[dict[str, Any]], event_id: int
+    db: Database[dict[str, Any]],
+    event_id: int,
+    *,
+    session: ClientSession | None = None,
 ) -> list[EventRankingOut]:
     entries = list(
         db["event_entries"]
-        .find({"event_id": event_id})
+        .find({"event_id": event_id}, session=session)
         .sort([("score", DESCENDING), ("time_taken_seconds", ASCENDING), ("user_id", ASCENDING)])
         .limit(25)
     )
@@ -655,6 +691,7 @@ def _event_leaderboard(
         for u in db["users"].find(
             {"id": {"$in": user_ids}},
             {"id": 1, "username": 1, "character_class": 1},
+            session=session,
         )
     }
 
@@ -720,36 +757,50 @@ def register(
             detail=str(exc),
         ) from exc
 
-    user = UserDoc(
-        id=get_next_sequence(db, "users"),
-        email=normalized_email,
-        username=normalized_username,
-        username_lower=normalized_username_lower,
-        hashed_password=pw_hash,
-        xp=50,  # Welcome bonus XP
-        streak=1,
-    )
+    now = datetime.now(timezone.utc)
+    user_id = get_next_sequence(db, "users")
+    tx_id_holder: list[int] = []
+
+    def _register_tx(sess: ClientSession) -> tuple[UserDoc, UserOut]:
+        user_doc = UserDoc(
+            id=user_id,
+            email=normalized_email,
+            username=normalized_username,
+            username_lower=normalized_username_lower,
+            hashed_password=pw_hash,
+            xp=0,
+            last_xp_at=now,
+            streak=1,
+            created_at=now,
+        )
+        db["users"].insert_one(user_doc.model_dump(), session=sess)
+        # Welcome bonus is recorded atomically in the ledger and excluded from weekly leagues
+        grant = grant_xp_in_session(
+            db,
+            sess,
+            user_id=user_id,
+            raw_amount=50,
+            source="welcome",
+            reference_id="signup",
+            idempotency_key=f"welcome:{user_id}",
+            description="Joined the Pyrex Guild (+50 Welcome XP)",
+            counts_for_weekly=False,
+            apply_daily_cap=False,
+            created_at=now,
+            tx_id_holder=tx_id_holder,
+        )
+        return grant.user, _build_user_out(db, grant.user, session=sess)
+
     try:
-        db["users"].insert_one(user.model_dump())
+        user, user_out = run_in_transaction(db, _register_tx)
     except DuplicateKeyError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email or username already exists.",
         ) from exc
 
-    # Log welcome bonus XP transaction for leaderboard accuracy
-    tx = XPTransactionDoc(
-        id=get_next_sequence(db, "xp_transactions"),
-        user_id=user.id,
-        amount=50,
-        source="welcome",
-        reference_id="signup",
-        description="Joined the Pyrex Guild (+50 Welcome XP)",
-    )
-    db["xp_transactions"].insert_one(tx.model_dump())
-
     token = create_access_token(user.id, user.email)
-    return TokenResponse(access_token=token, user=_build_user_out(db, user))
+    return TokenResponse(access_token=token, user=user_out)
 
 
 @app.post("/api/auth/login", response_model=TokenResponse)
@@ -948,45 +999,49 @@ def submit_assessment(
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
     _enforce_rate_limit(request, "assessment_submit", max_requests=25, window_seconds=60)
-    now = datetime.now(timezone.utc)
-    # Atomically claim the unsubmitted assessment to prevent double-submit race conditions
-    raw = db["assessments"].find_one_and_update(
-        {"id": payload.assessment_id, "user_id": current_user.id, "submitted_at": None},
-        {"$set": {"submitted_at": now}},
-        return_document=ReturnDocument.BEFORE,
-    )
-    if raw is None:
-        existing = db["assessments"].find_one(
-            {"id": payload.assessment_id, "user_id": current_user.id},
-            {"submitted_at": 1},
-        )
-        if existing is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Assessment session not found."
+    idem_key = _extract_idempotency_key(request)
+    req_hash = compute_request_hash(payload.model_dump(mode="json"))
+    if idem_key:
+        try:
+            cached = load_idempotency_response(
+                db,
+                user_id=current_user.id,
+                endpoint="assessment_submit",
+                key=idem_key,
+                request_hash=req_hash,
             )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if cached is not None:
+            return AssessmentSubmitResponse.model_validate(cached)
+
+    raw = db["assessments"].find_one({"id": payload.assessment_id, "user_id": current_user.id})
+    if raw is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Assessment session not found."
+        )
+    assessment = AssessmentDoc.model_validate(raw)
+    if assessment.submitted_at is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This assessment session has already been submitted.",
         )
 
-    assessment = AssessmentDoc.model_validate(raw)
-    started = assessment.started_at
-    if started.tzinfo is None:
-        started = started.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    started = ensure_utc(assessment.started_at)
     elapsed = (now - started).total_seconds()
     timed_out = elapsed > (assessment.time_limit_seconds + 10)
 
     modules = _all_modules_sorted(db)
     valid_qids = {q.id for q in assessment.questions}
-    valid_answers = {
-        qid: ans for qid, ans in payload.answers.items() if qid in valid_qids
-    }
+    valid_answers = {qid: ans for qid, ans in payload.answers.items() if qid in valid_qids}
     # Complete beginners are tested strictly on Module 1, so cap placement at Level 2
     max_placement_level = (
         min(2, max(1, len(modules)))
         if assessment.self_rating == "new"
         else max(1, len(modules))
     )
+    # Grade outside transaction so sandbox/CPU work never holds DB locks
     evaluation = evaluate_dynamic_assessment(
         assessment.questions,
         valid_answers,
@@ -999,65 +1054,6 @@ def submit_assessment(
         evaluation["proficiency_label"]
         if passed
         else "Trial Incomplete — Starting at Level 1 (Python Fundamentals)"
-    )
-
-    xp_awarded = 0
-    new_achievements: list[AchievementOut] = []
-    user = current_user
-
-    # Atomically claim first-time assessment completion to eliminate concurrent double-XP races
-    claimed_first = db["users"].find_one_and_update(
-        {"id": current_user.id, "assessment_completed": False},
-        {"$set": {"assessment_completed": True}},
-        return_document=ReturnDocument.BEFORE,
-    )
-    if claimed_first is not None:
-        xp_awarded = 40 + (evaluation["score"] * 10) if passed else 20
-        user, _, xp_achs = _award_xp(
-            db,
-            user,
-            xp_awarded,
-            source="assessment",
-            reference_id=str(assessment.id),
-            description=f"Completed Skill Assessment ({evaluation['score']}/{evaluation['total_questions']})",
-        )
-        new_achievements.extend(xp_achs)
-
-    updated_doc = db["users"].find_one_and_update(
-        {"id": user.id},
-        {
-            "$set": {
-                "skill_self_rating": assessment.self_rating,
-                "assessment_completed": True,
-                "assessment_score": evaluation["score"],
-            },
-            "$max": {
-                "assessed_level": recommended_level,
-            },
-        },
-        return_document=ReturnDocument.AFTER,
-    )
-    if updated_doc:
-        user = UserDoc.model_validate(updated_doc)
-
-    if passed:
-        _grant_cosmetic(db, user.id, "emerald_scarf")
-        ach = _grant_achievement(db, user.id, "trial_tested")
-        if ach:
-            new_achievements.append(ach)
-
-    db["assessments"].update_one(
-        {"id": assessment.id},
-        {
-            "$set": {
-                "submitted_at": now,
-                "score": evaluation["score"],
-                "answered_count": evaluation["answered_count"],
-                "passed": passed,
-                "recommended_level": recommended_level,
-                "xp_awarded": xp_awarded,
-            }
-        },
     )
 
     if timed_out:
@@ -1080,27 +1076,143 @@ def submit_assessment(
             f"I've calibrated your path starting at Level {recommended_level} and gifted you the Wayfarer Scarf."
         )
 
-    # Reload user to include newly granted cosmetic
-    refreshed = db["users"].find_one({"id": user.id})
-    if refreshed:
-        user = UserDoc.model_validate(refreshed)
+    tx_id_holder: list[int] = []
 
-    return AssessmentSubmitResponse(
-        assessment_id=assessment.id,
-        passed=passed,
-        timed_out=timed_out,
-        score=evaluation["score"],
-        total_questions=evaluation["total_questions"],
-        answered_count=evaluation["answered_count"],
-        accuracy_pct=evaluation["accuracy_pct"],
-        self_rating=assessment.self_rating,
-        recommended_level=recommended_level,
-        proficiency_label=proficiency_label,
-        xp_awarded=xp_awarded,
-        mascot_message=mascot_msg,
-        user=_build_user_out(db, user),
-        new_achievements=new_achievements,
-    )
+    def _assessment_tx(sess: ClientSession) -> AssessmentSubmitResponse:
+        if idem_key:
+            cached_in_tx = load_idempotency_response(
+                db,
+                user_id=current_user.id,
+                endpoint="assessment_submit",
+                key=idem_key,
+                request_hash=req_hash,
+                session=sess,
+            )
+            if cached_in_tx is not None:
+                return AssessmentSubmitResponse.model_validate(cached_in_tx)
+
+        claim = db["assessments"].update_one(
+            {"id": assessment.id, "user_id": current_user.id, "submitted_at": None},
+            {"$set": {"submitted_at": now}},
+            session=sess,
+        )
+        if claim.matched_count == 0:
+            raise PermissionError("ALREADY_SUBMITTED")
+
+        xp_awarded = 0
+        xp_cap_notice: str | None = None
+        new_achievements: list[AchievementOut] = []
+
+        # Only award first-time assessment XP when passed with at least 1 correct answer;
+        # failed or 0-correct trials grant 0 XP and do NOT burn the one-time assessment reward.
+        if passed and evaluation["score"] > 0:
+            raw_assessment_xp = 40 + (evaluation["score"] * 10)
+            grant = grant_xp_in_session(
+                db,
+                sess,
+                user_id=current_user.id,
+                raw_amount=raw_assessment_xp,
+                source="assessment",
+                reference_id=str(assessment.id),
+                idempotency_key=f"assessment_complete:{current_user.id}",
+                description=f"Completed Skill Assessment ({evaluation['score']}/{evaluation['total_questions']})",
+                counts_for_weekly=True,
+                apply_daily_cap=True,
+                created_at=now,
+                metadata={
+                    "assessment_id": assessment.id,
+                    "score": evaluation["score"],
+                    "total_questions": evaluation["total_questions"],
+                },
+                tx_id_holder=tx_id_holder,
+            )
+            xp_awarded = grant.xp_awarded
+            xp_cap_notice = grant.xp_cap_notice
+            new_achievements.extend(grant.new_achievements)
+
+        db["users"].update_one(
+            {"id": current_user.id},
+            {
+                "$set": {
+                    "skill_self_rating": assessment.self_rating,
+                    "assessment_completed": True,
+                    "assessment_score": evaluation["score"],
+                },
+                "$max": {"assessed_level": recommended_level},
+            },
+            session=sess,
+        )
+
+        if passed:
+            _grant_cosmetic_in_session(db, sess, current_user.id, "emerald_scarf")
+            ach = grant_achievement_in_session(db, sess, current_user.id, "trial_tested")
+            if ach:
+                new_achievements.append(ach)
+
+        db["assessments"].update_one(
+            {"id": assessment.id},
+            {
+                "$set": {
+                    "submitted_at": now,
+                    "score": evaluation["score"],
+                    "answered_count": evaluation["answered_count"],
+                    "passed": passed,
+                    "recommended_level": recommended_level,
+                    "xp_awarded": xp_awarded,
+                }
+            },
+            session=sess,
+        )
+
+        refreshed = db["users"].find_one({"id": current_user.id}, session=sess)
+        updated_user = UserDoc.model_validate(refreshed)
+        response = AssessmentSubmitResponse(
+            assessment_id=assessment.id,
+            passed=passed,
+            timed_out=timed_out,
+            score=evaluation["score"],
+            total_questions=evaluation["total_questions"],
+            answered_count=evaluation["answered_count"],
+            accuracy_pct=evaluation["accuracy_pct"],
+            self_rating=assessment.self_rating,
+            recommended_level=recommended_level,
+            proficiency_label=proficiency_label,
+            xp_awarded=xp_awarded,
+            xp_cap_notice=xp_cap_notice,
+            mascot_message=mascot_msg,
+            user=_build_user_out(db, updated_user, session=sess),
+            new_achievements=new_achievements,
+        )
+        if idem_key:
+            save_idempotency_response_in_session(
+                db,
+                sess,
+                user_id=current_user.id,
+                endpoint="assessment_submit",
+                key=idem_key,
+                request_hash=req_hash,
+                response_body=response.model_dump(mode="json"),
+            )
+        return response
+
+    try:
+        return execute_submit_transaction(
+            db,
+            _assessment_tx,
+            user_id=current_user.id,
+            endpoint="assessment_submit",
+            idempotency_key=idem_key,
+            request_hash=req_hash,
+            response_validator=AssessmentSubmitResponse.model_validate,
+            tx_id_holder=tx_id_holder,
+        )
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This assessment session has already been submitted.",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1153,13 +1265,7 @@ def get_dashboard(
             break
 
     recent_txs = [
-        XPTransactionOut(
-            id=int(tx["id"]),
-            amount=int(tx["amount"]),
-            source=tx["source"],
-            description=tx.get("description", ""),
-            created_at=tx["created_at"],
-        )
+        _serialize_xp_tx(tx)
         for tx in db["xp_transactions"]
         .find({"user_id": current_user.id})
         .sort("created_at", DESCENDING)
@@ -1167,15 +1273,7 @@ def get_dashboard(
     ]
 
     # Compute current all-time rank using the exact same tie-break as /api/leaderboard
-    higher_xp_count = db["users"].count_documents(
-        {
-            "$or": [
-                {"xp": {"$gt": current_user.xp}},
-                {"xp": current_user.xp, "id": {"$lt": current_user.id}},
-            ]
-        }
-    )
-    rank_all_time = higher_xp_count + 1
+    rank_all_time = _all_time_rank_for_user(db, current_user)
 
     user_out = _build_user_out(db, current_user)
     return DashboardOut(
@@ -1210,13 +1308,7 @@ def get_progression(
     ]
 
     recent_txs = [
-        XPTransactionOut(
-            id=int(tx["id"]),
-            amount=int(tx["amount"]),
-            source=tx["source"],
-            description=tx.get("description", ""),
-            created_at=tx["created_at"],
-        )
+        _serialize_xp_tx(tx)
         for tx in db["xp_transactions"]
         .find({"user_id": current_user.id})
         .sort("created_at", DESCENDING)
@@ -1234,6 +1326,38 @@ def get_progression(
         cosmetics=cosmetics,
         achievements=_user_achievements_list(db, current_user.id),
         recent_xp=recent_txs,
+    )
+
+
+@app.get("/api/xp/ledger", response_model=XPLedgerSummaryOut)
+def get_xp_ledger(
+    limit: int = Query(default=30, ge=1, le=100),
+    current_user: UserDoc = Depends(get_current_user),
+    db: Database[dict[str, Any]] = Depends(get_db),
+):
+    """Return the authenticated learner's authoritative XP ledger, balance audit, and daily cap state."""
+    ledger_sum, _ = compute_ledger_sum(db, current_user.id)
+    daily_stats = get_daily_xp_stats(db, current_user.id)
+    daily_xp = daily_stats["weekly_eligible_xp"]
+    _, current_mult, _ = compute_bracketed_diminished_xp(100, daily_xp)
+    txs = [
+        _serialize_xp_tx(tx)
+        for tx in db["xp_transactions"]
+        .find({"user_id": current_user.id})
+        .sort([("created_at", DESCENDING), ("id", DESCENDING)])
+        .limit(limit)
+    ]
+    return XPLedgerSummaryOut(
+        cached_xp=current_user.xp,
+        ledger_sum=ledger_sum,
+        is_consistent=current_user.xp == ledger_sum,
+        daily_weekly_xp_today=daily_xp,
+        daily_soft_cap=DAILY_SOFT_CAP_XP,
+        current_daily_multiplier=current_mult,
+        rewarded_chapter_quizzes_today=daily_stats["rewarded_chapter_quizzes"],
+        chapter_quiz_full_limit=CHAPTER_QUIZ_FULL_XP_LIMIT,
+        chapter_quiz_half_limit=CHAPTER_QUIZ_HALF_XP_LIMIT,
+        transactions=txs,
     )
 
 
@@ -1448,8 +1572,24 @@ def submit_dynamic_quiz(
     user: UserDoc | None = Depends(get_optional_user),
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
-    """Grade a dynamically generated quiz session server-side and award XP/progress."""
+    """Grade a dynamically generated quiz session server-side and atomically award XP/progress."""
     _enforce_rate_limit(request, "quiz_submit", max_requests=60, window_seconds=60)
+    idem_key = _extract_idempotency_key(request)
+    req_hash = compute_request_hash(payload.model_dump(mode="json"))
+    if user is not None and idem_key:
+        try:
+            cached = load_idempotency_response(
+                db,
+                user_id=user.id,
+                endpoint="quiz_submit",
+                key=idem_key,
+                request_hash=req_hash,
+            )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if cached is not None:
+            return DynamicQuizSubmitResponse.model_validate(cached)
+
     raw = db["quiz_sessions"].find_one({"id": payload.session_id})
     if raw is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Quiz session not found.")
@@ -1470,30 +1610,27 @@ def submit_dynamic_quiz(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Guest quiz sessions cannot be submitted by an authenticated account.",
         )
-
-    now = datetime.now(timezone.utc)
-    if session.lesson_id is None:
-        # Atomically claim full chapter quiz sessions once to prevent double-XP replay races
-        claimed = db["quiz_sessions"].find_one_and_update(
-            {"id": session.id, "submitted_at": None},
-            {"$set": {"submitted_at": now}},
-            return_document=ReturnDocument.BEFORE,
+    if session.submitted_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This quiz session has already been submitted. Start a fresh quiz!",
         )
-        if claimed is None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="This quiz session has already been submitted. Start a fresh quiz!",
-            )
 
     modules = _all_modules_sorted(db)
     module = next((m for m in modules if m.id == session.module_id), None)
     if module is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Module not found.")
 
+    lesson: LessonDoc | None = (
+        next((l for l in module.lessons if l.id == session.lesson_id), None)
+        if session.lesson_id is not None
+        else None
+    )
+
+    # Grade all questions outside transaction so sandbox execution never holds DB locks
     ans_map = {a.question_id: a for a in payload.answers}
     results: list[DynamicQuestionGradeOut] = []
     correct_count = 0
-
     for q in session.questions:
         ans = ans_map.get(q.id)
         graded = grade_dynamic_question(
@@ -1509,132 +1646,257 @@ def submit_dynamic_quiz(
     total_questions = len(session.questions)
     accuracy_pct = int(round((correct_count / max(1, total_questions)) * 100))
     passed = accuracy_pct >= 60 if total_questions > 1 else correct_count == total_questions
+    now = datetime.now(timezone.utc)
+    tx_id_holder: list[int] = []
 
-    xp_earned = 0
-    leveled_up = False
-    new_level: int | None = None
-    evolved = False
-    evolution_stage: int | None = None
-    mascot_stage: int | None = None
-    unlocked_next_module: int | None = None
-    new_achievements: list[AchievementOut] = []
+    def _quiz_submit_tx(sess: ClientSession) -> DynamicQuizSubmitResponse:
+        if user is not None and idem_key:
+            cached_in_tx = load_idempotency_response(
+                db,
+                user_id=user.id,
+                endpoint="quiz_submit",
+                key=idem_key,
+                request_hash=req_hash,
+                session=sess,
+            )
+            if cached_in_tx is not None:
+                return DynamicQuizSubmitResponse.model_validate(cached_in_tx)
 
-    if passed:
-        if user is not None:
-            completed_ids = _completed_lesson_ids(db, user)
-            unlocked_ids = _compute_unlocked_module_ids(modules, user, completed_ids)
+        xp_earned = 0
+        raw_xp = 0
+        already_completed = False
+        reward_kind = "failed_attempt"
+        xp_cap_notice: str | None = None
+        leveled_up = False
+        new_level: int | None = None
+        evolved = False
+        evolution_stage: int | None = None
+        mascot_stage: int | None = None
+        unlocked_next_module: int | None = None
+        new_achievements: list[AchievementOut] = []
+        updated_user: UserDoc | None = user
 
-            if session.lesson_id is not None:
-                lesson = next((l for l in module.lessons if l.id == session.lesson_id), None)
-                reward_xp = lesson.xp_reward if lesson else 25
-                progress = UserProgressDoc(
-                    user_id=user.id,
-                    lesson_id=session.lesson_id,
-                    module_id=module.id,
-                    completed=True,
-                    xp_earned=reward_xp,
-                )
-                try:
-                    db["user_progress"].insert_one(progress.model_dump())
-                except DuplicateKeyError:
-                    pass
-                else:
-                    user, xp_meta, xp_achs = _award_xp(
+        if session.lesson_id is not None and lesson is not None:
+            if passed:
+                if user is not None:
+                    completed_before = _completed_lesson_ids(db, user, session=sess)
+                    unlocked_before = _compute_unlocked_module_ids(modules, user, completed_before)
+                    outcome = complete_lesson_in_session(
                         db,
-                        user,
-                        reward_xp,
-                        source="lesson",
-                        reference_id=f"lesson:{session.lesson_id}",
-                        description=f"Cleared {lesson.title if lesson else 'Dynamic Lesson'}",
+                        sess,
+                        user_id=user.id,
+                        module=module,
+                        lesson=lesson,
+                        modules=modules,
+                        unlocked_ids_before=unlocked_before,
+                        quiz_session_id=session.id,
+                        quiz_session_score=accuracy_pct,
+                        quiz_session_correct_count=correct_count,
+                        now=now,
+                        tx_id_holder=tx_id_holder,
                     )
-                    xp_earned = reward_xp
-                    leveled_up = xp_meta["leveled_up"]
-                    new_level = xp_meta["new_level"]
-                    evolved = xp_meta["evolved"]
-                    evolution_stage = xp_meta["evolution_stage"]
-                    mascot_stage = xp_meta["mascot_stage"]
-                    new_achievements.extend(xp_achs)
-
-                    first_ach = _grant_achievement(db, user.id, "first_spark")
-                    if first_ach:
-                        new_achievements.append(first_ach)
-
-                    if lesson and lesson.is_milestone:
-                        chap_ach = _grant_achievement(
-                            db, user.id, f"chapter_{module.order_index}_master"
-                        )
-                        if chap_ach:
-                            new_achievements.append(chap_ach)
-                        next_mod = next(
-                            (m for m in modules if m.order_index == module.order_index + 1), None
-                        )
-                        if next_mod and next_mod.id not in unlocked_ids:
-                            unlocked_next_module = next_mod.id
-            elif session.submitted_at is None:
-                # Full dynamic chapter quiz awards XP once per session
-                reward_xp = max(15, correct_count * 15)
-                user, xp_meta, xp_achs = _award_xp(
-                    db,
-                    user,
-                    reward_xp,
-                    source="quiz",
-                    reference_id=f"quiz_session:{session.id}",
-                    description=f"Dynamic Quiz: {module.title} ({correct_count}/{total_questions})",
+                    updated_user = outcome.user
+                    xp_earned = outcome.xp_earned
+                    raw_xp = outcome.raw_xp
+                    already_completed = outcome.already_completed
+                    reward_kind = outcome.reward_kind
+                    xp_cap_notice = outcome.xp_cap_notice
+                    leveled_up = outcome.leveled_up
+                    new_level = outcome.new_level
+                    evolved = outcome.evolved
+                    evolution_stage = outcome.evolution_stage
+                    mascot_stage = outcome.mascot_stage
+                    unlocked_next_module = outcome.unlocked_next_module
+                    new_achievements = outcome.new_achievements
+                else:
+                    claim = db["quiz_sessions"].update_one(
+                        {"id": session.id, "submitted_at": None},
+                        {
+                            "$set": {
+                                "submitted_at": now,
+                                "score": accuracy_pct,
+                                "correct_count": correct_count,
+                                "passed": True,
+                                "xp_awarded": lesson.xp_reward,
+                                "reward_status": "guest",
+                            }
+                        },
+                        session=sess,
+                    )
+                    if claim.matched_count == 0:
+                        raise PermissionError("ALREADY_SUBMITTED")
+                    xp_earned = lesson.xp_reward
+                    raw_xp = lesson.xp_reward
+                    reward_kind = "guest"
+            else:
+                # Failed lesson attempt stays retryable (submitted_at remains None)
+                db["quiz_sessions"].update_one(
+                    {"id": session.id, "submitted_at": None},
+                    {
+                        "$inc": {"attempt_count": 1},
+                        "$set": {
+                            "score": accuracy_pct,
+                            "correct_count": correct_count,
+                            "passed": False,
+                            "reward_status": "failed_attempt",
+                        },
+                    },
+                    session=sess,
                 )
-                xp_earned = reward_xp
-                leveled_up = xp_meta["leveled_up"]
-                new_level = xp_meta["new_level"]
-                evolved = xp_meta["evolved"]
-                evolution_stage = xp_meta["evolution_stage"]
-                mascot_stage = xp_meta["mascot_stage"]
-                new_achievements.extend(xp_achs)
         else:
-            xp_earned = max(15, correct_count * 15)
+            # Full dynamic chapter quiz: atomically claim single-use session
+            claim = db["quiz_sessions"].update_one(
+                {"id": session.id, "submitted_at": None},
+                {
+                    "$set": {
+                        "submitted_at": now,
+                        "score": accuracy_pct,
+                        "correct_count": correct_count,
+                        "passed": passed,
+                    }
+                },
+                session=sess,
+            )
+            if claim.matched_count == 0:
+                raise PermissionError("ALREADY_SUBMITTED")
 
-    db["quiz_sessions"].update_one(
-        {"id": session.id},
-        {
-            "$set": {
-                "submitted_at": now,
-                "score": accuracy_pct,
-                "correct_count": correct_count,
-                "passed": passed,
-                "xp_awarded": xp_earned,
-            }
-        },
-    )
+            if passed:
+                base_quiz_xp = max(15, correct_count * 15)
+                raw_xp = base_quiz_xp
+                if user is not None:
+                    grant = grant_xp_in_session(
+                        db,
+                        sess,
+                        user_id=user.id,
+                        raw_amount=base_quiz_xp,
+                        source="quiz",
+                        reference_id=f"quiz_session:{session.id}",
+                        idempotency_key=f"quiz_session:{user.id}:{session.id}",
+                        description=f"Dynamic Quiz: {module.title} ({correct_count}/{total_questions})",
+                        counts_for_weekly=True,
+                        apply_daily_cap=True,
+                        apply_chapter_quiz_limit=True,
+                        created_at=now,
+                        metadata={
+                            "module_id": module.id,
+                            "session_id": session.id,
+                            "correct_count": correct_count,
+                            "total_questions": total_questions,
+                        },
+                        tx_id_holder=tx_id_holder,
+                    )
+                    updated_user = grant.user
+                    xp_earned = grant.xp_awarded
+                    xp_cap_notice = grant.xp_cap_notice
+                    leveled_up = grant.leveled_up
+                    new_level = grant.new_level
+                    evolved = grant.evolved
+                    evolution_stage = grant.evolution_stage
+                    mascot_stage = grant.mascot_stage
+                    new_achievements = grant.new_achievements
+                    reward_kind = (
+                        "capped"
+                        if grant.capped
+                        else ("diminished" if grant.diminished else "chapter_quiz")
+                    )
+                    db["quiz_sessions"].update_one(
+                        {"id": session.id},
+                        {
+                            "$set": {
+                                "xp_awarded": xp_earned,
+                                "xp_transaction_id": grant.transaction_id,
+                                "xp_cap_notice": xp_cap_notice or "",
+                                "reward_status": reward_kind,
+                            }
+                        },
+                        session=sess,
+                    )
+                else:
+                    xp_earned = base_quiz_xp
+                    reward_kind = "guest"
+                    db["quiz_sessions"].update_one(
+                        {"id": session.id},
+                        {"$set": {"xp_awarded": xp_earned, "reward_status": "guest"}},
+                        session=sess,
+                    )
+            else:
+                db["quiz_sessions"].update_one(
+                    {"id": session.id},
+                    {"$set": {"xp_awarded": 0, "reward_status": "failed_attempt"}},
+                    session=sess,
+                )
 
-    if passed:
-        mascot_feedback = (
-            f"Brilliant mastery! {correct_count}/{total_questions} ({accuracy_pct}%) on {module.title}!"
+        if passed:
+            mascot_feedback = (
+                f"Brilliant mastery! {correct_count}/{total_questions} ({accuracy_pct}%) on {module.title}!"
+            )
+            if already_completed:
+                mascot_feedback = (
+                    "Already mastered—and still sharp! Keep advancing along the quest path."
+                )
+            elif unlocked_next_module:
+                mascot_feedback += " You also unlocked the next chapter!"
+        else:
+            mascot_feedback = (
+                f"You scored {correct_count}/{total_questions} ({accuracy_pct}%). Review the feedback and try a fresh set of questions!"
+            )
+
+        user_out = _build_user_out(db, updated_user, session=sess) if updated_user else None
+        response = DynamicQuizSubmitResponse(
+            session_id=session.id,
+            module_id=module.id,
+            lesson_id=session.lesson_id,
+            correct_count=correct_count,
+            total_questions=total_questions,
+            accuracy_pct=accuracy_pct,
+            passed=passed,
+            xp_earned=xp_earned,
+            raw_xp=raw_xp,
+            total_xp=updated_user.xp if updated_user else None,
+            already_completed=already_completed,
+            reward_kind=reward_kind,
+            xp_cap_notice=xp_cap_notice,
+            mascot_feedback=mascot_feedback,
+            results=results,
+            leveled_up=leveled_up,
+            new_level=new_level,
+            evolved=evolved,
+            evolution_stage=evolution_stage,
+            mascot_stage=mascot_stage,
+            unlocked_next_module=unlocked_next_module,
+            new_achievements=new_achievements,
+            user=user_out,
         )
-        if unlocked_next_module:
-            mascot_feedback += " You also unlocked the next chapter!"
-    else:
-        mascot_feedback = (
-            f"You scored {correct_count}/{total_questions} ({accuracy_pct}%). Review the feedback and try a fresh set of questions!"
-        )
+        if user is not None and idem_key and (passed or session.lesson_id is None):
+            save_idempotency_response_in_session(
+                db,
+                sess,
+                user_id=user.id,
+                endpoint="quiz_submit",
+                key=idem_key,
+                request_hash=req_hash,
+                response_body=response.model_dump(mode="json"),
+            )
+        return response
 
-    return DynamicQuizSubmitResponse(
-        session_id=session.id,
-        module_id=module.id,
-        lesson_id=session.lesson_id,
-        correct_count=correct_count,
-        total_questions=total_questions,
-        accuracy_pct=accuracy_pct,
-        passed=passed,
-        xp_earned=xp_earned,
-        total_xp=user.xp if user else None,
-        mascot_feedback=mascot_feedback,
-        results=results,
-        leveled_up=leveled_up,
-        new_level=new_level,
-        evolved=evolved,
-        evolution_stage=evolution_stage,
-        mascot_stage=mascot_stage,
-        unlocked_next_module=unlocked_next_module,
-        new_achievements=new_achievements,
-    )
+    try:
+        return execute_submit_transaction(
+            db,
+            _quiz_submit_tx,
+            user_id=user.id if user else None,
+            endpoint="quiz_submit",
+            idempotency_key=idem_key,
+            request_hash=req_hash,
+            response_validator=DynamicQuizSubmitResponse.model_validate,
+            tx_id_holder=tx_id_holder,
+        )
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This quiz session has already been submitted. Start a fresh quiz!",
+        ) from exc
 
 
 @app.get("/api/curriculum/modules/{module_id}/study", response_model=ModuleStudyMaterialOut)
@@ -1802,6 +2064,22 @@ def submit_lesson(
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
     _enforce_rate_limit(request, "lesson_submit", max_requests=60, window_seconds=60)
+    idem_key = _extract_idempotency_key(request)
+    req_hash = compute_request_hash(payload.model_dump(mode="json"))
+    if user is not None and idem_key:
+        try:
+            cached = load_idempotency_response(
+                db,
+                user_id=user.id,
+                endpoint="lesson_submit",
+                key=idem_key,
+                request_hash=req_hash,
+            )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if cached is not None:
+            return LessonSubmitResponse.model_validate(cached)
+
     modules = _all_modules_sorted(db)
     module = next((m for m in modules if m.id == payload.module_id), None)
     if module is None:
@@ -1840,6 +2118,7 @@ def submit_lesson(
     mascot_feedback = ""
     explanation = ""
 
+    # Grade answer outside transaction so sandbox execution never holds DB locks
     if payload.session_id is not None:
         raw_session = db["quiz_sessions"].find_one({"id": payload.session_id})
         if raw_session is None:
@@ -1858,7 +2137,6 @@ def submit_lesson(
                 detail="Guest quiz sessions cannot be submitted by an authenticated account.",
             )
         # Strictly bind lesson submission to a single-lesson session for this exact lesson
-        # so a reusable module_quiz easy MCQ can never unlock milestones or other lessons.
         if (
             session.session_type != "lesson"
             or session.module_id != module.id
@@ -1893,30 +2171,16 @@ def submit_lesson(
         error = graded["error"]
         mascot_feedback = str(graded["feedback"])
         explanation = str(graded.get("explanation", ""))
-        if correct:
-            claimed_lesson_sess = db["quiz_sessions"].find_one_and_update(
-                {"id": session.id, "submitted_at": None},
-                {
-                    "$set": {
-                        "submitted_at": datetime.now(timezone.utc),
-                        "correct_count": 1,
-                        "passed": True,
-                    }
-                },
-                return_document=ReturnDocument.BEFORE,
-            )
-            if claimed_lesson_sess is None:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="This lesson session has already been completed.",
-                )
     elif lesson.lesson_type == "quiz" and lesson.choices:
         if payload.selected_choice_index is None:
             return LessonSubmitResponse(
                 correct=False,
                 xp_earned=0,
+                raw_xp=0,
+                reward_kind="failed_attempt",
                 total_xp=user.xp if user else None,
                 mascot_feedback="Pick one of the answer choices before checking!",
+                user=_build_user_out(db, user) if user else None,
             )
         correct = payload.selected_choice_index == lesson.correct_choice_index
         mascot_feedback = (
@@ -1930,8 +2194,11 @@ def submit_lesson(
             return LessonSubmitResponse(
                 correct=False,
                 xp_earned=0,
+                raw_xp=0,
+                reward_kind="failed_attempt",
                 total_xp=user.xp if user else None,
                 mascot_feedback="Your editor is empty! Write a Python spell and run it.",
+                user=_build_user_out(db, user) if user else None,
             )
         result = execute_python_safely(code)
         stdout = result.stdout
@@ -1941,10 +2208,13 @@ def submit_lesson(
             return LessonSubmitResponse(
                 correct=False,
                 xp_earned=0,
+                raw_xp=0,
+                reward_kind="failed_attempt",
                 total_xp=user.xp if user else None,
                 mascot_feedback="Whoops, Python hit a snag! Check the error console and try again.",
                 stdout=stdout,
                 error=error,
+                user=_build_user_out(db, user) if user else None,
             )
 
         missing_kw = [kw for kw in lesson.expected_keywords if kw not in code]
@@ -1972,89 +2242,158 @@ def submit_lesson(
             detail="This lesson uses dynamically generated questions. Start a session via POST /api/quiz/start and pass session_id.",
         )
 
-    xp_earned = 0
-    leveled_up = False
-    new_level: int | None = None
-    evolved = False
-    evolution_stage: int | None = None
-    mascot_stage: int | None = None
-    unlocked_next_module: int | None = None
-    new_achievements: list[AchievementOut] = []
-
-    if correct:
-        if user is not None:
-            progress = UserProgressDoc(
-                user_id=user.id,
-                lesson_id=lesson.id,
-                module_id=lesson.module_id,
-                completed=True,
-                xp_earned=lesson.xp_reward,
+    if not correct:
+        # Track failed attempt without closing session so learners can retry immediately
+        if payload.session_id is not None:
+            db["quiz_sessions"].update_one(
+                {"id": payload.session_id, "submitted_at": None},
+                {"$inc": {"attempt_count": 1}, "$set": {"reward_status": "failed_attempt"}},
             )
-            try:
-                db["user_progress"].insert_one(progress.model_dump())
-            except DuplicateKeyError:
-                mascot_feedback = (
-                    "Already mastered—and still sharp! Keep advancing along the quest path."
+        return LessonSubmitResponse(
+            correct=False,
+            xp_earned=0,
+            raw_xp=0,
+            reward_kind="failed_attempt",
+            total_xp=user.xp if user else None,
+            mascot_feedback=mascot_feedback,
+            explanation=explanation,
+            stdout=stdout,
+            error=error,
+            user=_build_user_out(db, user) if user else None,
+        )
+
+    now = datetime.now(timezone.utc)
+    if user is None:
+        if payload.session_id is not None:
+            claimed = db["quiz_sessions"].update_one(
+                {"id": payload.session_id, "submitted_at": None},
+                {
+                    "$set": {
+                        "submitted_at": now,
+                        "correct_count": 1,
+                        "passed": True,
+                        "xp_awarded": lesson.xp_reward,
+                        "reward_status": "guest",
+                    }
+                },
+            )
+            if claimed.matched_count == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This lesson session has already been completed.",
                 )
-            else:
-                user, xp_meta, xp_achs = _award_xp(
-                    db,
-                    user,
-                    lesson.xp_reward,
-                    source="lesson",
-                    reference_id=f"lesson:{lesson.id}",
-                    description=f"Cleared {lesson.title}",
-                )
-                xp_earned = lesson.xp_reward
-                leveled_up = xp_meta["leveled_up"]
-                new_level = xp_meta["new_level"]
-                evolved = xp_meta["evolved"]
-                evolution_stage = xp_meta["evolution_stage"]
-                mascot_stage = xp_meta["mascot_stage"]
-                new_achievements.extend(xp_achs)
+        return LessonSubmitResponse(
+            correct=True,
+            xp_earned=lesson.xp_reward,
+            raw_xp=lesson.xp_reward,
+            total_xp=None,
+            already_completed=False,
+            reward_kind="guest",
+            mascot_feedback=mascot_feedback + " Sign in to save this XP to your Pyrex profile!",
+            explanation=explanation,
+            stdout=stdout,
+            error=error,
+        )
 
-                first_ach = _grant_achievement(db, user.id, "first_spark")
-                if first_ach:
-                    new_achievements.append(first_ach)
+    tx_id_holder: list[int] = []
 
-                if lesson.is_milestone:
-                    chap_ach = _grant_achievement(
-                        db, user.id, f"chapter_{module.order_index}_master"
-                    )
-                    if chap_ach:
-                        new_achievements.append(chap_ach)
-                    next_mod = next(
-                        (m for m in modules if m.order_index == module.order_index + 1), None
-                    )
-                    if next_mod and next_mod.id not in unlocked_ids:
-                        unlocked_next_module = next_mod.id
-                        mascot_feedback = (
-                            f"Star Milestone conquered! You unlocked {next_mod.title}!"
-                        )
-        else:
-            xp_earned = lesson.xp_reward
-            mascot_feedback += " Sign in to save this XP to your Pyrex profile!"
+    def _lesson_submit_tx(sess: ClientSession) -> LessonSubmitResponse:
+        if idem_key:
+            cached_in_tx = load_idempotency_response(
+                db,
+                user_id=user.id,
+                endpoint="lesson_submit",
+                key=idem_key,
+                request_hash=req_hash,
+                session=sess,
+            )
+            if cached_in_tx is not None:
+                return LessonSubmitResponse.model_validate(cached_in_tx)
 
-    return LessonSubmitResponse(
-        correct=correct,
-        xp_earned=xp_earned,
-        total_xp=user.xp if user else None,
-        mascot_feedback=mascot_feedback,
-        explanation=explanation,
-        stdout=stdout,
-        error=error,
-        leveled_up=leveled_up,
-        new_level=new_level,
-        evolved=evolved,
-        evolution_stage=evolution_stage,
-        mascot_stage=mascot_stage,
-        unlocked_next_module=unlocked_next_module,
-        new_achievements=new_achievements,
-    )
+        completed_before = _completed_lesson_ids(db, user, session=sess)
+        unlocked_before = _compute_unlocked_module_ids(modules, user, completed_before)
+        outcome = complete_lesson_in_session(
+            db,
+            sess,
+            user_id=user.id,
+            module=module,
+            lesson=lesson,
+            modules=modules,
+            unlocked_ids_before=unlocked_before,
+            quiz_session_id=payload.session_id,
+            quiz_session_score=100,
+            quiz_session_correct_count=1,
+            now=now,
+            tx_id_holder=tx_id_holder,
+        )
+
+        feedback_msg = mascot_feedback
+        if outcome.already_completed:
+            feedback_msg = (
+                "Already mastered—and still sharp! Keep advancing along the quest path."
+            )
+        elif outcome.unlocked_next_module is not None:
+            next_mod = next(
+                (m for m in modules if m.id == outcome.unlocked_next_module), None
+            )
+            if next_mod is not None:
+                feedback_msg = f"Star Milestone conquered! You unlocked {next_mod.title}!"
+
+        response = LessonSubmitResponse(
+            correct=True,
+            xp_earned=outcome.xp_earned,
+            raw_xp=outcome.raw_xp,
+            total_xp=outcome.user.xp,
+            already_completed=outcome.already_completed,
+            reward_kind=outcome.reward_kind,
+            xp_cap_notice=outcome.xp_cap_notice,
+            mascot_feedback=feedback_msg,
+            explanation=explanation,
+            stdout=stdout,
+            error=error,
+            leveled_up=outcome.leveled_up,
+            new_level=outcome.new_level,
+            evolved=outcome.evolved,
+            evolution_stage=outcome.evolution_stage,
+            mascot_stage=outcome.mascot_stage,
+            unlocked_next_module=outcome.unlocked_next_module,
+            new_achievements=outcome.new_achievements,
+            user=_build_user_out(db, outcome.user, session=sess),
+        )
+        if idem_key:
+            save_idempotency_response_in_session(
+                db,
+                sess,
+                user_id=user.id,
+                endpoint="lesson_submit",
+                key=idem_key,
+                request_hash=req_hash,
+                response_body=response.model_dump(mode="json"),
+            )
+        return response
+
+    try:
+        return execute_submit_transaction(
+            db,
+            _lesson_submit_tx,
+            user_id=user.id,
+            endpoint="lesson_submit",
+            idempotency_key=idem_key,
+            request_hash=req_hash,
+            response_validator=LessonSubmitResponse.model_validate,
+            tx_id_holder=tx_id_holder,
+        )
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This lesson session has already been completed.",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
-# Leaderboard Endpoint (Real MongoDB Data — Weekly & All-Time)
+# Leaderboard Endpoint (Authoritative Ledger — Weekly & All-Time)
 # ---------------------------------------------------------------------------
 
 
@@ -2069,10 +2408,21 @@ def get_leaderboard(
 
     if period == "weekly":
         cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        weekly_match = {"created_at": {"$gte": cutoff}, "counts_for_weekly": {"$ne": False}}
+        positive_last_tx_expr = {
+            "$max": {"$cond": [{"$gt": ["$amount", 0]}, "$created_at", None]}
+        }
         pipeline = [
-            {"$match": {"created_at": {"$gte": cutoff}}},
-            {"$group": {"_id": "$user_id", "weekly_xp": {"$sum": "$amount"}}},
-            {"$sort": {"weekly_xp": -1, "_id": 1}},
+            {"$match": weekly_match},
+            {
+                "$group": {
+                    "_id": "$user_id",
+                    "weekly_xp": {"$sum": "$amount"},
+                    "last_tx_at": positive_last_tx_expr,
+                }
+            },
+            {"$match": {"weekly_xp": {"$gt": 0}}},
+            {"$sort": {"weekly_xp": -1, "last_tx_at": 1, "_id": 1}},
             {"$limit": 30},
         ]
         agg_rows = list(db["xp_transactions"].aggregate(pipeline))
@@ -2110,23 +2460,42 @@ def get_leaderboard(
             my_week_rows = list(
                 db["xp_transactions"].aggregate(
                     [
-                        {"$match": {"created_at": {"$gte": cutoff}, "user_id": user.id}},
-                        {"$group": {"_id": "$user_id", "weekly_xp": {"$sum": "$amount"}}},
+                        {"$match": {**weekly_match, "user_id": user.id}},
+                        {
+                            "$group": {
+                                "_id": "$user_id",
+                                "weekly_xp": {"$sum": "$amount"},
+                                "last_tx_at": positive_last_tx_expr,
+                            }
+                        },
                     ]
                 )
             )
-            if my_week_rows:
+            if my_week_rows and int(my_week_rows[0]["weekly_xp"]) > 0:
                 my_wxp = int(my_week_rows[0]["weekly_xp"])
+                my_last = my_week_rows[0]["last_tx_at"]
                 ahead_rows = list(
                     db["xp_transactions"].aggregate(
                         [
-                            {"$match": {"created_at": {"$gte": cutoff}}},
-                            {"$group": {"_id": "$user_id", "weekly_xp": {"$sum": "$amount"}}},
+                            {"$match": weekly_match},
+                            {
+                                "$group": {
+                                    "_id": "$user_id",
+                                    "weekly_xp": {"$sum": "$amount"},
+                                    "last_tx_at": positive_last_tx_expr,
+                                }
+                            },
+                            {"$match": {"weekly_xp": {"$gt": 0}}},
                             {
                                 "$match": {
                                     "$or": [
                                         {"weekly_xp": {"$gt": my_wxp}},
-                                        {"weekly_xp": my_wxp, "_id": {"$lt": user.id}},
+                                        {"weekly_xp": my_wxp, "last_tx_at": {"$lt": my_last}},
+                                        {
+                                            "weekly_xp": my_wxp,
+                                            "last_tx_at": my_last,
+                                            "_id": {"$lt": user.id},
+                                        },
                                     ]
                                 }
                             },
@@ -2136,7 +2505,13 @@ def get_leaderboard(
                 )
                 current_rank = (int(ahead_rows[0]["ahead"]) if ahead_rows else 0) + 1
     else:
-        cursor = db["users"].find({}).sort([("xp", DESCENDING), ("id", ASCENDING)]).limit(30)
+        # Directly backed by compound index `idx_users_xp_leaderboard` (xp DESC, last_xp_at ASC, id ASC)
+        cursor = (
+            db["users"]
+            .find({})
+            .sort([("xp", DESCENDING), ("last_xp_at", ASCENDING), ("id", ASCENDING)])
+            .limit(30)
+        )
         for idx, u in enumerate(cursor, start=1):
             uid = int(u["id"])
             xp_val = int(u.get("xp", 0))
@@ -2159,15 +2534,7 @@ def get_leaderboard(
                 )
             )
         if user is not None and current_rank is None:
-            ahead = db["users"].count_documents(
-                {
-                    "$or": [
-                        {"xp": {"$gt": user.xp}},
-                        {"xp": user.xp, "id": {"$lt": user.id}},
-                    ]
-                }
-            )
-            current_rank = ahead + 1
+            current_rank = _all_time_rank_for_user(db, user)
 
     return LeaderboardOut(period=period, entries=entries, current_user_rank=current_rank)
 
@@ -2386,6 +2753,24 @@ def submit_event_entry(
     db: Database[dict[str, Any]] = Depends(get_db),
 ):
     _enforce_rate_limit(request, "event_submit", max_requests=30, window_seconds=60)
+    idem_key = _extract_idempotency_key(request)
+    req_hash = compute_request_hash(
+        {"event_id": event_id, **payload.model_dump(mode="json")}
+    )
+    if idem_key:
+        try:
+            cached = load_idempotency_response(
+                db,
+                user_id=current_user.id,
+                endpoint=f"event_submit:{event_id}",
+                key=idem_key,
+                request_hash=req_hash,
+            )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if cached is not None:
+            return EventSubmitResponse.model_validate(cached)
+
     raw = db["events"].find_one({"id": event_id})
     if raw is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
@@ -2399,7 +2784,6 @@ def submit_event_entry(
         if raw_sess is not None:
             session = QuizSessionDoc.model_validate(raw_sess)
     else:
-        # Fallback: locate the user's most recent unsubmitted event session for this event
         raw_sess = db["quiz_sessions"].find_one(
             {
                 "session_type": "event",
@@ -2424,27 +2808,18 @@ def submit_event_entry(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to submit this event session.",
         )
-
-    now = datetime.now(timezone.utc)
-    # Atomically claim event session so it cannot be replayed or raced
-    claimed = db["quiz_sessions"].find_one_and_update(
-        {"id": session.id, "submitted_at": None},
-        {"$set": {"submitted_at": now}},
-        return_document=ReturnDocument.BEFORE,
-    )
-    if claimed is None:
+    if session.submitted_at is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This event session has already been submitted. Start a fresh run!",
         )
 
-    # Verify elapsed time server-side to prevent client-forged tiebreaker times
-    started = session.started_at
-    if started.tzinfo is None:
-        started = started.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    started = ensure_utc(session.started_at)
     server_elapsed = max(1, int(round((now - started).total_seconds())))
     timed_out = server_elapsed > ev.time_limit_seconds + 20
 
+    # Grade event questions outside transaction so sandbox runs never hold DB locks
     correct_count = 0
     score = 0
     if not timed_out:
@@ -2465,124 +2840,216 @@ def submit_event_entry(
                 score += q.points
 
     total_questions = len(session.questions)
-    db["quiz_sessions"].update_one(
-        {"id": session.id},
-        {
-            "$set": {
-                "score": score,
-                "correct_count": correct_count,
-                "passed": (not timed_out) and correct_count >= max(1, total_questions // 2),
-            }
-        },
-    )
     accuracy = correct_count / max(1, total_questions)
     clamped_time = min(ev.time_limit_seconds, max(server_elapsed, payload.time_taken_seconds))
+    tx_id_holder: list[int] = []
 
-    xp_awarded = 0
-    unlocked_cosmetic: CosmeticOut | None = None
-    new_achievements: list[AchievementOut] = []
-    user = current_user
+    def _event_submit_tx(sess: ClientSession) -> EventSubmitResponse:
+        if idem_key:
+            cached_in_tx = load_idempotency_response(
+                db,
+                user_id=current_user.id,
+                endpoint=f"event_submit:{event_id}",
+                key=idem_key,
+                request_hash=req_hash,
+                session=sess,
+            )
+            if cached_in_tx is not None:
+                return EventSubmitResponse.model_validate(cached_in_tx)
 
-    # Atomically insert initial entry to prevent concurrent double-XP farming and lost high scores
-    initial_xp = max(25, int(round(ev.xp_reward * max(0.3, accuracy)))) if not timed_out else 15
-    entry_doc = EventEntryDoc(
-        event_id=ev.id,
-        user_id=user.id,
-        score=score,
-        correct_count=correct_count,
-        total_questions=total_questions,
-        time_taken_seconds=clamped_time,
-        xp_awarded=initial_xp,
-        reward_cosmetic_id=ev.reward_cosmetic_id if (not timed_out and accuracy >= 0.5) else None,
-    )
-    try:
-        db["event_entries"].insert_one(entry_doc.model_dump())
-        is_first_entry = True
-    except DuplicateKeyError:
-        is_first_entry = False
-
-    if is_first_entry:
-        xp_awarded = initial_xp
-        user, _, xp_achs = _award_xp(
-            db,
-            user,
-            xp_awarded,
-            source="event",
-            reference_id=f"event:{ev.id}",
-            description=f"Competed in {ev.title} ({correct_count}/{total_questions})",
-        )
-        new_achievements.extend(xp_achs)
-    elif not timed_out:
-        # Atomically update only when strictly beating existing score or tying with faster time
-        db["event_entries"].update_one(
-            {
-                "event_id": ev.id,
-                "user_id": user.id,
-                "$or": [
-                    {"score": {"$lt": score}},
-                    {"score": score, "time_taken_seconds": {"$gt": clamped_time}},
-                ],
-            },
+        claim = db["quiz_sessions"].update_one(
+            {"id": session.id, "submitted_at": None},
             {
                 "$set": {
+                    "submitted_at": now,
+                    "score": score,
+                    "correct_count": correct_count,
+                    "passed": (not timed_out) and correct_count >= max(1, total_questions // 2),
+                }
+            },
+            session=sess,
+        )
+        if claim.matched_count == 0:
+            raise PermissionError("ALREADY_SUBMITTED")
+
+        xp_awarded = 0
+        xp_cap_notice: str | None = None
+        xp_tx_id: int | None = None
+        reward_status = "failed_attempt"
+        unlocked_cosmetic: CosmeticOut | None = None
+        new_achievements: list[AchievementOut] = []
+
+        # Only award event XP when within time limit AND at least 1 question answered correctly.
+        # Timed-out or 0-correct runs earn 0 XP and do NOT burn `event_complete:{uid}:{ev.id}`.
+        if not timed_out and correct_count > 0:
+            raw_event_xp = max(25, int(round(ev.xp_reward * max(0.3, accuracy))))
+            grant = grant_xp_in_session(
+                db,
+                sess,
+                user_id=current_user.id,
+                raw_amount=raw_event_xp,
+                source="event",
+                reference_id=f"event:{ev.id}",
+                idempotency_key=f"event_complete:{current_user.id}:{ev.id}",
+                description=f"Competed in {ev.title} ({correct_count}/{total_questions})",
+                counts_for_weekly=True,
+                apply_daily_cap=True,
+                created_at=now,
+                metadata={
+                    "event_id": ev.id,
+                    "session_id": session.id,
                     "score": score,
                     "correct_count": correct_count,
                     "total_questions": total_questions,
-                    "time_taken_seconds": clamped_time,
-                    "submitted_at": now,
-                    **(
-                        {"reward_cosmetic_id": ev.reward_cosmetic_id}
-                        if accuracy >= 0.5 and ev.reward_cosmetic_id
-                        else {}
-                    ),
+                },
+                tx_id_holder=tx_id_holder,
+            )
+            xp_awarded = grant.xp_awarded
+            xp_cap_notice = grant.xp_cap_notice
+            xp_tx_id = grant.transaction_id
+            new_achievements.extend(grant.new_achievements)
+            reward_status = (
+                "repeat_practice"
+                if grant.already_granted
+                else ("diminished" if grant.diminished else "first_completion")
+            )
+
+        existing_entry = db["event_entries"].find_one(
+            {"event_id": ev.id, "user_id": current_user.id},
+            session=sess,
+        )
+        if existing_entry is None:
+            entry_doc = EventEntryDoc(
+                event_id=ev.id,
+                user_id=current_user.id,
+                score=score,
+                correct_count=correct_count,
+                total_questions=total_questions,
+                time_taken_seconds=clamped_time,
+                xp_awarded=xp_awarded,
+                reward_cosmetic_id=(
+                    ev.reward_cosmetic_id if (not timed_out and accuracy >= 0.5) else None
+                ),
+                submitted_at=now,
+            )
+            db["event_entries"].insert_one(entry_doc.model_dump(), session=sess)
+        elif not timed_out:
+            # Update high score or faster tiebreaker cleanly, plus preserve awarded XP
+            should_improve = score > int(existing_entry.get("score", 0)) or (
+                score == int(existing_entry.get("score", 0))
+                and clamped_time < int(existing_entry.get("time_taken_seconds", 999999))
+            )
+            update_fields: dict[str, Any] = {}
+            if should_improve:
+                update_fields.update(
+                    {
+                        "score": score,
+                        "correct_count": correct_count,
+                        "total_questions": total_questions,
+                        "time_taken_seconds": clamped_time,
+                        "submitted_at": now,
+                    }
+                )
+            if accuracy >= 0.5 and ev.reward_cosmetic_id:
+                update_fields["reward_cosmetic_id"] = ev.reward_cosmetic_id
+            if xp_awarded > 0 and int(existing_entry.get("xp_awarded", 0)) == 0:
+                update_fields["xp_awarded"] = xp_awarded
+            if update_fields:
+                db["event_entries"].update_one(
+                    {"event_id": ev.id, "user_id": current_user.id},
+                    {"$set": update_fields},
+                    session=sess,
+                )
+
+        db["quiz_sessions"].update_one(
+            {"id": session.id},
+            {
+                "$set": {
+                    "xp_awarded": xp_awarded,
+                    "xp_transaction_id": xp_tx_id,
+                    "xp_cap_notice": xp_cap_notice or "",
+                    "reward_status": reward_status,
                 }
             },
+            session=sess,
         )
 
-    # Grant cosmetic reward if participant scored at least 50% within time limit
-    if not timed_out and accuracy >= 0.5 and ev.reward_cosmetic_id:
-        unlocked_cosmetic = _grant_cosmetic(db, user.id, ev.reward_cosmetic_id)
+        # Grant cosmetic reward if participant scored at least 50% within time limit
+        if not timed_out and accuracy >= 0.5 and ev.reward_cosmetic_id:
+            unlocked_cosmetic = _grant_cosmetic_in_session(
+                db, sess, current_user.id, ev.reward_cosmetic_id
+            )
 
-    ach_c = _grant_achievement(db, user.id, "arena_challenger")
-    if ach_c:
-        new_achievements.append(ach_c)
-    if not timed_out and accuracy >= 0.8:
-        ach_champ = _grant_achievement(db, user.id, "arena_champion")
-        if ach_champ:
-            new_achievements.append(ach_champ)
+        ach_c = grant_achievement_in_session(db, sess, current_user.id, "arena_challenger")
+        if ach_c:
+            new_achievements.append(ach_c)
+        if not timed_out and accuracy >= 0.8:
+            ach_champ = grant_achievement_in_session(db, sess, current_user.id, "arena_champion")
+            if ach_champ:
+                new_achievements.append(ach_champ)
 
-    rankings = _event_leaderboard(db, ev.id)
-    _, exact_rank = _user_event_standing(db, ev.id, user.id)
-    my_rank = exact_rank or max(1, len(rankings))
+        rankings = _event_leaderboard(db, ev.id, session=sess)
+        _, exact_rank = _user_event_standing(db, ev.id, current_user.id, session=sess)
+        my_rank = exact_rank or max(1, len(rankings))
 
-    refreshed = db["users"].find_one({"id": user.id})
-    if refreshed:
-        user = UserDoc.model_validate(refreshed)
+        refreshed = db["users"].find_one({"id": current_user.id}, session=sess)
+        updated_user = UserDoc.model_validate(refreshed)
 
-    if timed_out:
-        feedback = "Time expired before your submission arrived! Start a fresh arena run to set a timed score."
-    elif accuracy >= 0.8:
-        feedback = f"Legendary run! {correct_count}/{total_questions} solved in {clamped_time}s — you claimed Rank #{my_rank}!"
-    elif accuracy >= 0.5:
-        feedback = f"Great battle! {correct_count}/{total_questions} solved — you unlocked the event reward!"
-    else:
-        feedback = f"Valiant effort ({correct_count}/{total_questions})! Sharpen your skills in the Quest Map and challenge again for the cosmetic reward."
+        if timed_out:
+            feedback = "Time expired before your submission arrived! Start a fresh arena run to set a timed score."
+        elif accuracy >= 0.8:
+            feedback = f"Legendary run! {correct_count}/{total_questions} solved in {clamped_time}s — you claimed Rank #{my_rank}!"
+        elif accuracy >= 0.5:
+            feedback = f"Great battle! {correct_count}/{total_questions} solved — you unlocked the event reward!"
+        else:
+            feedback = f"Valiant effort ({correct_count}/{total_questions})! Sharpen your skills in the Quest Map and challenge again for the cosmetic reward."
 
-    return EventSubmitResponse(
-        event_id=ev.id,
-        score=score,
-        correct_count=correct_count,
-        total_questions=total_questions,
-        time_taken_seconds=clamped_time,
-        timed_out=timed_out,
-        xp_awarded=xp_awarded,
-        unlocked_cosmetic=unlocked_cosmetic,
-        rank=my_rank,
-        mascot_feedback=feedback,
-        user=_build_user_out(db, user),
-        leaderboard=rankings,
-        new_achievements=new_achievements,
-    )
+        response = EventSubmitResponse(
+            event_id=ev.id,
+            score=score,
+            correct_count=correct_count,
+            total_questions=total_questions,
+            time_taken_seconds=clamped_time,
+            timed_out=timed_out,
+            xp_awarded=xp_awarded,
+            xp_cap_notice=xp_cap_notice,
+            unlocked_cosmetic=unlocked_cosmetic,
+            rank=my_rank,
+            mascot_feedback=feedback,
+            user=_build_user_out(db, updated_user, session=sess),
+            leaderboard=rankings,
+            new_achievements=new_achievements,
+        )
+        if idem_key:
+            save_idempotency_response_in_session(
+                db,
+                sess,
+                user_id=current_user.id,
+                endpoint=f"event_submit:{event_id}",
+                key=idem_key,
+                request_hash=req_hash,
+                response_body=response.model_dump(mode="json"),
+            )
+        return response
+
+    try:
+        return execute_submit_transaction(
+            db,
+            _event_submit_tx,
+            user_id=current_user.id,
+            endpoint=f"event_submit:{event_id}",
+            idempotency_key=idem_key,
+            request_hash=req_hash,
+            response_validator=EventSubmitResponse.model_validate,
+            tx_id_holder=tx_id_holder,
+        )
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This event session has already been submitted. Start a fresh run!",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------

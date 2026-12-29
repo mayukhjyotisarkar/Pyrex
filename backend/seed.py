@@ -22,8 +22,8 @@ from models import (
     EventDoc,
     EventEntryDoc,
     UserDoc,
-    XPTransactionDoc,
 )
+from xp_service import grant_xp_in_session, run_in_transaction
 
 # Competitive Event metadata ONLY — questions are dynamically generated from the active curriculum!
 EVENTS_METADATA_SEED: list[dict[str, Any]] = [
@@ -236,7 +236,7 @@ def seed_demo_ecosystem(db: Database[dict[str, Any]]) -> None:
             email=learner["email"],
             username=learner["username"],
             hashed_password=demo_pw_hash,
-            xp=learner["xp"],
+            xp=0,
             streak=learner["streak"],
             avatar_color=learner["avatar_color"],
             character_class=learner["character_class"],
@@ -248,38 +248,51 @@ def seed_demo_ecosystem(db: Database[dict[str, Any]]) -> None:
             equipped_cosmetics=["starlight_cloak"] if idx < 2 else ["emerald_scarf"],
             created_at=now - timedelta(days=14 - idx),
         )
+        older_xp = max(0, learner["xp"] - learner["weekly_xp"])
+        tx_old_id_holder: list[int] = []
+        tx_week_id_holder: list[int] = []
+
+        def _seed_learner_tx(sess) -> None:
+            db["users"].insert_one(user_doc.model_dump(), session=sess)
+            if older_xp > 0:
+                grant_xp_in_session(
+                    db,
+                    sess,
+                    user_id=user_id,
+                    raw_amount=older_xp,
+                    source="lesson",
+                    reference_id="historical",
+                    idempotency_key=f"seed:{user_id}:historical",
+                    description="Completed Python quests",
+                    counts_for_weekly=True,
+                    apply_daily_cap=False,
+                    created_at=now - timedelta(days=12),
+                    tx_id_holder=tx_old_id_holder,
+                )
+            if learner["weekly_xp"] > 0:
+                grant_xp_in_session(
+                    db,
+                    sess,
+                    user_id=user_id,
+                    raw_amount=learner["weekly_xp"],
+                    source="event",
+                    reference_id="weekly_quests",
+                    idempotency_key=f"seed:{user_id}:weekly",
+                    description="Weekly arena & quest XP",
+                    counts_for_weekly=True,
+                    apply_daily_cap=False,
+                    created_at=now - timedelta(days=1, hours=idx * 2),
+                    tx_id_holder=tx_week_id_holder,
+                )
+
         try:
-            db["users"].insert_one(user_doc.model_dump())
+            run_in_transaction(db, _seed_learner_tx)
         except Exception:
             refetched = db["users"].find_one({"email": learner["email"]}, {"id": 1})
             if refetched is not None:
                 username_to_id[learner["username"]] = int(refetched["id"])
             continue
         username_to_id[learner["username"]] = user_id
-
-        older_xp = max(0, learner["xp"] - learner["weekly_xp"])
-        if older_xp > 0:
-            tx_old = XPTransactionDoc(
-                id=get_next_sequence(db, "xp_transactions"),
-                user_id=user_id,
-                amount=older_xp,
-                source="lesson",
-                reference_id="historical",
-                description="Completed Python quests",
-                created_at=now - timedelta(days=12),
-            )
-            db["xp_transactions"].insert_one(tx_old.model_dump())
-
-        tx_week = XPTransactionDoc(
-            id=get_next_sequence(db, "xp_transactions"),
-            user_id=user_id,
-            amount=learner["weekly_xp"],
-            source="event",
-            reference_id="weekly_quests",
-            description="Weekly arena & quest XP",
-            created_at=now - timedelta(days=1, hours=idx * 2),
-        )
-        db["xp_transactions"].insert_one(tx_week.model_dump())
 
         for event_id, score, correct_cnt, time_sec in learner["event_scores"]:
             ev = next((e for e in EVENTS_METADATA_SEED if e["id"] == event_id), None)

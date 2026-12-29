@@ -111,7 +111,7 @@ Pyrex/
 ### Prerequisites
 - **Python 3.11+**
 - **Node.js 20+** and **npm**
-- **MongoDB** (local `mongod` on `127.0.0.1:27017` or a MongoDB Atlas connection URI)
+- **MongoDB** (MongoDB Atlas or local single-node replica set `--replSet rs0` via `backend/scripts/start_local_rs.ps1`)
 
 ### 1. Clone the Repository
 ```bash
@@ -125,7 +125,7 @@ cd backend
 cp .env.example .env
 ```
 
-Edit `backend/.env` with your MongoDB URI (for local MongoDB: `MONGODB_URI=mongodb://127.0.0.1:27017`) and optional `GEMINI_API_KEY`:
+Edit `backend/.env` with your MongoDB replica set URI (for local dev, run `powershell -ExecutionPolicy Bypass -File backend/scripts/start_local_rs.ps1` and set `MONGODB_URI=mongodb://127.0.0.1:27018/?replicaSet=rs0`; Atlas URIs work out of the box) and optional `GEMINI_API_KEY`:
 
 | Variable | Description | Default |
 |---|---|---|

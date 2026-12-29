@@ -20,6 +20,7 @@ import type {
   ModuleStudyMaterial,
   ProgressionResponse,
   User,
+  XPLedgerSummary,
 } from '../types/pyrex';
 
 const API_BASE = import.meta.env.VITE_API_URL ?? '';
@@ -149,12 +150,16 @@ export function startAssessment(
   });
 }
 
-export function submitAssessment(payload: {
-  assessment_id: number;
-  answers: Record<string, number | string>;
-}): Promise<AssessmentSubmitResponse> {
+export function submitAssessment(
+  payload: {
+    assessment_id: number;
+    answers: Record<string, number | string>;
+  },
+  idempotencyKey?: string
+): Promise<AssessmentSubmitResponse> {
   return request<AssessmentSubmitResponse>('/api/assessment/submit', {
     method: 'POST',
+    headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
     body: JSON.stringify(payload),
   });
 }
@@ -166,6 +171,10 @@ export function fetchDashboard(): Promise<DashboardResponse> {
 
 export function fetchProgression(): Promise<ProgressionResponse> {
   return request<ProgressionResponse>('/api/progression');
+}
+
+export function fetchXpLedger(limit = 30): Promise<XPLedgerSummary> {
+  return request<XPLedgerSummary>(`/api/xp/ledger?limit=${limit}`);
 }
 
 // Curriculum, PDF Management & Dynamic Quizzes
@@ -245,12 +254,16 @@ export function startDynamicQuiz(payload: {
   });
 }
 
-export function submitDynamicQuiz(payload: {
-  session_id: number;
-  answers: DynamicAnswerPayload[];
-}): Promise<DynamicQuizSubmitResponse> {
+export function submitDynamicQuiz(
+  payload: {
+    session_id: number;
+    answers: DynamicAnswerPayload[];
+  },
+  idempotencyKey?: string
+): Promise<DynamicQuizSubmitResponse> {
   return request<DynamicQuizSubmitResponse>('/api/quiz/submit', {
     method: 'POST',
+    headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
     body: JSON.stringify(payload),
   });
 }
@@ -262,17 +275,21 @@ export function runPythonCode(code: string): Promise<CodeRunResponse> {
   });
 }
 
-export function submitLesson(payload: {
-  module_id: number;
-  lesson_id: number;
-  session_id?: number;
-  question_id?: string;
-  code?: string;
-  selected_choice_index?: number;
-  text_answer?: string;
-}): Promise<LessonSubmitResponse> {
+export function submitLesson(
+  payload: {
+    module_id: number;
+    lesson_id: number;
+    session_id?: number;
+    question_id?: string;
+    code?: string;
+    selected_choice_index?: number;
+    text_answer?: string;
+  },
+  idempotencyKey?: string
+): Promise<LessonSubmitResponse> {
   return request<LessonSubmitResponse>('/api/lessons/submit', {
     method: 'POST',
+    headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
     body: JSON.stringify(payload),
   });
 }
@@ -303,10 +320,12 @@ export function submitEventEntry(
     session_id?: number;
     answers: Record<string, number | string>;
     time_taken_seconds: number;
-  }
+  },
+  idempotencyKey?: string
 ): Promise<EventSubmitResponse> {
   return request<EventSubmitResponse>(`/api/events/${eventId}/submit`, {
     method: 'POST',
+    headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
     body: JSON.stringify(payload),
   });
 }

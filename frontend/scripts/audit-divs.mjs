@@ -3,6 +3,7 @@ import path from 'node:path';
 import { chromium } from 'playwright-core';
 
 const BASE_URL = process.env.PYREX_FRONTEND_URL || 'http://localhost:5173';
+const API_URL = process.env.PYREX_API_URL || 'http://127.0.0.1:8000';
 const SCREENSHOT_DIR = process.env.PYREX_AUDIT_SCREENSHOTS || '';
 
 const BROWSER_CANDIDATES = [
@@ -415,7 +416,244 @@ async function main() {
     }
     await darkCtx.close();
 
-    console.log(JSON.stringify({ consoleErrors, editorChecks, reports: allReports }, null, 2));
+    // Authenticated Phase 1 UI Audits (Light & Dark Modes):
+    // 1. Evolution XP ledger badges ("All-Time Only" live from Welcome XP + "50% XP" diminishing multiplier)
+    // 2. LessonWorkspace "Practice Replay" badge + role="status" xp_cap_notice
+    // 3. DynamicChapterQuizModal role="status" daily chapter quiz xp_cap_notice
+    const phase1Checks = {
+      liveWelcomeAllTimeBadgeLight: false,
+      liveWelcomeAllTimeBadgeDark: false,
+      evolutionMultiplierBadgeLight: false,
+      evolutionMultiplierBadgeDark: false,
+      lessonPracticeReplayAndCapNoticeLight: false,
+      lessonPracticeReplayAndCapNoticeDark: false,
+      chapterQuizCapNoticeLight: false,
+      chapterQuizCapNoticeDark: false,
+    };
+
+    const auditSuffix = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const regResp = await fetch(`${API_URL}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: `pw_${auditSuffix}@pyrex.dev`,
+        username: `pw_${auditSuffix}`,
+        password: 'auditpassword123',
+      }),
+    });
+    if (!regResp.ok) {
+      throw new Error(`Failed to register Playwright audit user: ${regResp.status}`);
+    }
+    const authPayload = await regResp.json();
+    const authToken = authPayload.access_token;
+    const authUser = authPayload.user;
+
+    for (const theme of ['light', 'dark']) {
+      const authCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const authPage = await authCtx.newPage();
+      authPage.on('console', (msg) => {
+        if (msg.type() === 'error') {
+          const txt = msg.text();
+          if (!txt.includes('ERR_NAME_NOT_RESOLVED')) {
+            consoleErrors.push(`[auth-${theme}] ${txt}`);
+          }
+        }
+      });
+      authPage.on('pageerror', (err) => {
+        consoleErrors.push(`[auth-${theme}] ${err.message}`);
+      });
+
+      await authPage.addInitScript(
+        ({ t, tok, uid }) => {
+          window.localStorage.setItem('pyrex-theme', t);
+          window.localStorage.setItem('pyrex_access_token', tok);
+          // Mark Module 1 theory explored for this user so Lesson & Chapter Quiz open directly to challenges
+          window.localStorage.setItem(`pyrex_explored_module_theory_v2:user_${uid}`, JSON.stringify([1]));
+          window.localStorage.setItem('pyrex_explored_module_theory_v2:guest', JSON.stringify([1]));
+        },
+        { t: theme, tok: authToken, uid: authUser.id }
+      );
+
+      // (A) Live /evolution check: real backend welcome transaction renders "All-Time Only"
+      await authPage.goto(`${BASE_URL}/evolution`, { waitUntil: 'networkidle', timeout: 25000 });
+      await authPage.waitForTimeout(500);
+      const liveAllTimeVisible = await authPage.getByText('All-Time Only', { exact: true }).first().isVisible();
+      if (theme === 'light') phase1Checks.liveWelcomeAllTimeBadgeLight = liveAllTimeVisible;
+      else phase1Checks.liveWelcomeAllTimeBadgeDark = liveAllTimeVisible;
+
+      // Augment /api/progression with a 50% XP diminished ledger entry alongside the real Welcome row
+      await authPage.route('**/api/progression', async (route) => {
+        const upstream = await route.fetch();
+        const json = await upstream.json();
+        json.recent_xp = [
+          {
+            id: 9999,
+            amount: 15,
+            raw_amount: 30,
+            multiplier: 0.5,
+            source: 'quiz',
+            counts_for_weekly: true,
+            idempotency_key: 'quiz_session:audit:9999',
+            description: 'Dynamic Quiz: Module 01 (2/2)',
+            created_at: new Date().toISOString(),
+          },
+          ...(json.recent_xp || []),
+        ];
+        await route.fulfill({ response: upstream, json });
+      });
+      await authPage.reload({ waitUntil: 'networkidle', timeout: 25000 });
+      await authPage.waitForTimeout(500);
+      const multVisible = await authPage.getByText('50% XP', { exact: true }).first().isVisible();
+      if (theme === 'light') phase1Checks.evolutionMultiplierBadgeLight = multVisible;
+      else phase1Checks.evolutionMultiplierBadgeDark = multVisible;
+      allReports.push(await runDomDivAudit(authPage, `evolution-ledger-${theme}`, theme));
+      await authPage.unroute('**/api/progression');
+
+      // (B) Authenticated LessonWorkspace: Repeat Practice badge + role="status" xp_cap_notice
+      await authPage.route('**/api/lessons/submit', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            correct: true,
+            xp_earned: 0,
+            raw_xp: 0,
+            total_xp: authUser.xp,
+            already_completed: true,
+            reward_kind: 'repeat_practice',
+            xp_cap_notice:
+              'Daily soft cap (600 weekly XP) active — diminishing returns applied (~50% XP) so you still earn XP while keeping weekly leagues fair.',
+            mascot_feedback:
+              'Already mastered—and still sharp! Keep advancing along the quest path.',
+            explanation: 'Great review of Module 1 fundamentals.',
+            stdout: '',
+            error: null,
+            leveled_up: false,
+            new_level: authUser.character_level,
+            evolved: false,
+            evolution_stage: authUser.evolution_stage,
+            mascot_stage: authUser.mascot_stage,
+            unlocked_next_module: null,
+            new_achievements: [],
+            user: authUser,
+          }),
+        });
+      });
+
+      await authPage.goto(`${BASE_URL}/lesson/1/1`, { waitUntil: 'networkidle', timeout: 25000 });
+      await authPage.getByRole('button', { name: /^Check$/i }).waitFor({ state: 'visible', timeout: 15000 });
+      // Answer whichever dynamic question type was generated so "Check" becomes enabled
+      const textBox = authPage.locator('#pyrex-text-answer');
+      const cmBox = authPage.locator('#pyrex-lesson-editor .cm-content');
+      if (await textBox.isVisible()) {
+        await textBox.fill('print');
+      } else if (await cmBox.isVisible()) {
+        await cmBox.click();
+        await authPage.keyboard.type('print("ok")');
+      } else {
+        const firstChoice = authPage.locator('button:has(code)').first();
+        if (await firstChoice.isVisible()) {
+          await firstChoice.click();
+        }
+      }
+      await authPage.getByRole('button', { name: /^Check$/i }).click();
+      await authPage.waitForTimeout(500);
+      const replayVisible = await authPage.getByText('Practice Replay', { exact: true }).first().isVisible();
+      const lessonNoticeVisible = await authPage
+        .locator('[role="status"]')
+        .filter({ hasText: /600 weekly XP/i })
+        .first()
+        .isVisible();
+      if (theme === 'light') {
+        phase1Checks.lessonPracticeReplayAndCapNoticeLight = replayVisible && lessonNoticeVisible;
+      } else {
+        phase1Checks.lessonPracticeReplayAndCapNoticeDark = replayVisible && lessonNoticeVisible;
+      }
+      allReports.push(await runDomDivAudit(authPage, `lesson-replay-cap-${theme}`, theme));
+      await authPage.unroute('**/api/lessons/submit');
+
+      // (C) Authenticated DynamicChapterQuizModal: role="status" daily chapter quiz cap notice
+      await authPage.route('**/api/quiz/submit', async (route) => {
+        const reqBody = route.request().postDataJSON();
+        const ans = Array.isArray(reqBody?.answers) ? reqBody.answers : [];
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            session_id: reqBody?.session_id ?? 1,
+            module_id: 1,
+            lesson_id: null,
+            correct_count: Math.max(1, ans.length),
+            total_questions: Math.max(1, ans.length),
+            accuracy_pct: 100,
+            passed: true,
+            xp_earned: 0,
+            raw_xp: 75,
+            total_xp: authUser.xp,
+            already_completed: false,
+            reward_kind: 'capped',
+            xp_cap_notice:
+              'Daily chapter quiz XP cap reached (2 full-XP + 2 half-XP quizzes/day). Your quiz was still graded for practice — tackle new lessons or return tomorrow for fresh quiz XP!',
+            mascot_feedback: 'Brilliant mastery! Practice complete.',
+            results: ans.map((a) => ({
+              question_id: a.question_id,
+              correct: true,
+              feedback: 'Correct!',
+              explanation: '',
+              stdout: '',
+              error: null,
+            })),
+            leveled_up: false,
+            new_level: authUser.character_level,
+            evolved: false,
+            evolution_stage: authUser.evolution_stage,
+            mascot_stage: authUser.mascot_stage,
+            unlocked_next_module: null,
+            new_achievements: [],
+            user: authUser,
+          }),
+        });
+      });
+
+      await authPage.goto(`${BASE_URL}/dashboard`, { waitUntil: 'networkidle', timeout: 25000 });
+      await authPage.waitForTimeout(700);
+      const quizModalBtn = authPage.getByRole('button', { name: /Chapter Quiz|Dynamic Quiz/i }).first();
+      if (await quizModalBtn.isVisible()) {
+        await quizModalBtn.click();
+        const dialog = authPage.locator('dialog[open]').first();
+        await dialog
+          .getByRole('button', { name: /Submit Dynamic Quiz/i })
+          .waitFor({ state: 'visible', timeout: 15000 });
+        // Provide at least one answer so "Submit Dynamic Quiz" enables
+        const dlgChoice = dialog.locator('button.font-code').first();
+        const dlgText = dialog.locator('textarea').first();
+        const dlgCm = dialog.locator('.cm-content').first();
+        if (await dlgChoice.isVisible()) {
+          await dlgChoice.click();
+        } else if (await dlgText.isVisible()) {
+          await dlgText.fill('print');
+        } else if (await dlgCm.isVisible()) {
+          await dlgCm.click();
+          await authPage.keyboard.type('\nprint(1)');
+        }
+        await dialog.getByRole('button', { name: /Submit Dynamic Quiz/i }).click();
+        await authPage.waitForTimeout(500);
+        const quizNoticeVisible = await dialog
+          .locator('[role="status"]')
+          .filter({ hasText: /Daily chapter quiz XP cap reached/i })
+          .first()
+          .isVisible();
+        if (theme === 'light') phase1Checks.chapterQuizCapNoticeLight = quizNoticeVisible;
+        else phase1Checks.chapterQuizCapNoticeDark = quizNoticeVisible;
+        allReports.push(await runDomDivAudit(authPage, `chapter-quiz-cap-${theme}`, theme));
+      }
+      await authPage.unroute('**/api/quiz/submit');
+      await authCtx.close();
+    }
+
+    console.log(
+      JSON.stringify({ consoleErrors, editorChecks, phase1Checks, reports: allReports }, null, 2)
+    );
 
     const editorFailed =
       !editorChecks.autoCloseParenQuoteOk ||
@@ -423,8 +661,11 @@ async function main() {
       !editorChecks.autoIndentOk ||
       !editorChecks.liveRunOk;
 
+    const phase1Failed = Object.values(phase1Checks).some((ok) => !ok);
+
     const totalFailures =
       (editorFailed ? 1 : 0) +
+      (phase1Failed ? 1 : 0) +
       allReports.reduce(
         (sum, r) =>
           sum +
