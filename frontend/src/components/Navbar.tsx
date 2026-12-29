@@ -37,11 +37,13 @@ export function Navbar() {
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-2 px-4 sm:px-6">
         <Link to="/" className="group flex shrink-0 items-center gap-2.5 rounded-xl pr-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FF9600]">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl border-2 border-[#FF9600]/40 bg-[#131F24] transition-transform group-hover:scale-105"><RiveMascot size={36} interactive={false} /></div>
-          <span className="font-silkscreen text-xl font-bold tracking-wider text-white">Pyrex</span>
+          <span className="font-silkscreen hidden text-xl font-bold tracking-wider text-white md:inline">Pyrex</span>
         </Link>
 
-        <nav aria-label="Primary navigation" className="hidden items-center gap-0.5 md:flex">
-          {NAV_ITEMS.map((item) => <NavLink key={item.to} to={item.to} className={navLinkClass}>{item.label}</NavLink>)}
+        <nav aria-label="Primary navigation" className="flex min-w-0 flex-1 items-center justify-center gap-0.5">
+          <div className="flex min-w-0 flex-1 items-center justify-center gap-0 overflow-x-auto">
+            {NAV_ITEMS.map((item) => <NavLink key={item.to} to={item.to} className={navLinkClass}>{item.label}</NavLink>)}
+          </div>
           <div className="relative">
             <button type="button" onClick={() => setMoreOpen((open) => !open)} aria-expanded={moreOpen} className={`flex items-center gap-1 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-extrabold uppercase tracking-wider transition-colors ${moreOpen ? 'bg-[#1E293B]/80 text-[#FF9600]' : 'text-slate-300 hover:bg-[#1E293B]/50 hover:text-white'}`}>
               More <ChevronDown className={`h-3.5 w-3.5 transition-transform ${moreOpen ? 'rotate-180' : ''}`} />
@@ -68,19 +70,6 @@ export function Navbar() {
         </div>
       </div>
 
-      <nav aria-label="Primary navigation" className="relative z-10 flex items-center justify-center gap-0.5 border-t border-[#1E293B] bg-[#0B101E]/90 px-1 py-1 sm:gap-1 md:hidden">
-        {NAV_ITEMS.map((item) => <NavLink key={item.to} to={item.to} className={navLinkClass}>{item.label}</NavLink>)}
-        <div className="relative">
-          <button type="button" onClick={() => setMoreOpen((open) => !open)} aria-expanded={moreOpen} className={`flex items-center gap-0.5 whitespace-nowrap rounded-xl px-2 py-1.5 text-[10px] font-extrabold uppercase tracking-wider transition-colors sm:gap-1 sm:px-3 sm:py-2 sm:text-xs ${moreOpen ? 'bg-[#1E293B]/80 text-[#FF9600]' : 'text-slate-300 hover:bg-[#1E293B]/50 hover:text-white'}`}>
-            More <ChevronDown className={`h-3 w-3 transition-transform sm:h-3.5 sm:w-3.5 ${moreOpen ? 'rotate-180' : ''}`} />
-          </button>
-          {moreOpen && <div className="absolute right-0 top-full mt-2 flex min-w-40 flex-col rounded-2xl border border-slate-700 bg-[#0E1628] p-2 shadow-2xl sm:min-w-44">
-            {isAuthenticated && <button type="button" onClick={signOut} className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-extrabold uppercase tracking-wider text-slate-300 hover:bg-[#1E293B] hover:text-white"><LogOut className="h-4 w-4" /> Logout</button>}
-            {MORE_ITEMS.map((item) => <NavLink key={item.to} to={item.to} onClick={closeMenus} className={`${navLinkClass({ isActive: false })} block`}>{item.label}</NavLink>)}
-            {!isAuthenticated && <Link to="/login" onClick={closeMenus} className="block rounded-xl px-3 py-2 text-xs font-extrabold uppercase tracking-wider text-slate-300 hover:bg-[#1E293B] hover:text-white">Sign In</Link>}
-          </div>}
-        </div>
-      </nav>
       {isAuthenticated && user && <StreakStatusDialog open={streakDialogOpen} onClose={() => setStreakDialogOpen(false)} />}
     </header>
   );
