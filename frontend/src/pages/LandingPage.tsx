@@ -242,12 +242,14 @@ export function LandingPage() {
                   <Compass className="h-5 w-5" />
                   Start Your Adventure
                 </button>
-                <Link
-                  to={isAuthenticated ? '/evolution' : '/login?mode=signup'}
-                  className="btn-3d inline-flex items-center gap-2 rounded-2xl border-2 border-[#37464F] border-b-4 bg-[#131F24] px-6 py-4 text-sm font-extrabold uppercase tracking-wider text-[#58CC02] hover:bg-[#1A2930] active:border-b-2"
-                >
-                  {isAuthenticated ? 'Evolution Chamber' : 'Create Hero Free'}
-                </Link>
+                {!isAuthenticated && (
+                  <Link
+                    to="/login?mode=signup"
+                    className="btn-3d inline-flex items-center gap-2 rounded-2xl border-2 border-[#37464F] border-b-4 bg-[#131F24] px-6 py-4 text-sm font-extrabold uppercase tracking-wider text-[#58CC02] hover:bg-[#1A2930] active:border-b-2"
+                  >
+                    Create Hero Free
+                  </Link>
+                )}
               </div>
             </motion.div>
 

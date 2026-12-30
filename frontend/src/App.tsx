@@ -2,6 +2,7 @@ import { MotionConfig } from 'framer-motion';
 import { Suspense, lazy } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AnimatedPixelBackdrop } from './components/AnimatedPixelBackdrop';
+import { LandingNavbar } from './components/LandingNavbar';
 import { PixelHourglassLoader } from './components/LottieWidgets';
 import { Navbar } from './components/Navbar';
 import { PostLoginWelcome } from './components/PostLoginWelcome';
@@ -65,7 +66,9 @@ function AppShell() {
   } = useAuth();
   const { isLessonActive } = useMascot();
   const hideNavbar =
-    location.pathname === '/login' || location.pathname.startsWith('/lesson/');
+    location.pathname === '/' ||
+    location.pathname === '/login' ||
+    location.pathname.startsWith('/lesson/');
   const showCornerMascot = !hideNavbar && !showPostLoginWelcome && !isLessonActive;
 
   return (
@@ -73,7 +76,7 @@ function AppShell() {
       <AnimatedPixelBackdrop />
       <SnakeCursor />
       <div className="relative z-10">
-        {!hideNavbar && <Navbar />}
+        {location.pathname === '/' ? <LandingNavbar /> : !hideNavbar && <Navbar />}
         <Suspense fallback={<RouteLoadingFallback />}>
           <Routes>
             <Route path="/" element={<LandingPage />} />
